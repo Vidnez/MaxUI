@@ -63,6 +63,8 @@ The OpenEXR libraries (soname `-2_2.so.23`) are from the 2.2 series, packaged by
 
 Based on https://github.com/kyannon/gba-ds (GPL-3.0). The MaxUI changes (`gbads-maxui/`) are derivative works and are also under GPL-3.0. The corresponding source of the binaries in the release is in `gbads-maxui/` and in the upstream repository.
 
+Third-party files inside `gbads-maxui/`: `pak/gamecontrollerdb.txt` is the SDL game controller database (SDL_GameControllerDB, zlib license, https://github.com/mdqinc/SDL_GameControllerDB), and `files/maxra/libretro.h` is the libretro API header (MIT, https://github.com/libretro/libretro-common).
+
 ## 6. P8-NATIVE.pak (Pico-8)
 
 | Component | License |
