@@ -8,7 +8,7 @@
 #                               (to also drop the Docker deps: docker volume rm gbads-deps)
 #
 # The gba-ds clone goes next to MinUI:  <workspace>/MinUI  and  <workspace>/gba-ds
-# (<workspace> is the folder that contains the MinUI repository this script lives in, or $WORKSPACE).
+# (<workspace> is the folder that contains the MaxUI repository folder (named MinUI) this script lives in, or $WORKSPACE).
 # The cross-build needs the x86_64 Linux toolchain of upstream's own script: on Linux x86_64 it runs
 # natively (needs git, cmake, make, zip, python3); anywhere else (macOS...) it runs inside Docker
 # (linux/amd64), which must be installed and running; there deps/ (toolchain, mGBA, SDL2) lives in the Docker volume
@@ -110,7 +110,7 @@ fi
 # =====================================================================================================
 # stage 1: on the host — clone next to MinUI, apply the patches, bring in our files
 # =====================================================================================================
-WS="$(find_workspace)" || { echo "Put this folder inside your MinUI repository (or set WORKSPACE=/path/with/MinUI)." >&2; exit 1; }
+WS="$(find_workspace)" || { echo "Put this folder inside the MaxUI repository folder (it must be named MinUI), or set WORKSPACE=/path/that/contains/it." >&2; exit 1; }
 SRC="$WS/gba-ds"
 echo "workspace: $WS"
 echo "gba-ds:    $SRC"
@@ -140,7 +140,7 @@ for p in "$HERE"/patches/*.patch; do
 	else
 		echo >&2
 		echo "$(basename "$p") collides with $REF and needs a manual merge (conflict markers are in $SRC)." >&2
-		echo "Send me the output above and the version ($REF); until then build the pinned one: GBADS_REF=$GBADS_PINNED" >&2
+		echo "Resolve the conflict, or build the pinned version instead: GBADS_REF=$GBADS_PINNED" >&2
 		git -C "$SRC" diff --name-only --diff-filter=U >&2 || true
 		exit 1
 	fi

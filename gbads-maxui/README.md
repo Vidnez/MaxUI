@@ -2,9 +2,9 @@
 
 Builds `GBADS.pak` (kyannon/gba-ds v1.6.3 + MaxUI changes) for the RGB30.
 
-    /Users/vidnez/minui-workspace/
-      MinUI/                 <- your MaxUI repository (put this folder inside it, e.g. MinUI/gbads-maxui/)
-      gba-ds/                <- cloned by the script, next to MinUI
+    <workspace>/
+      MinUI/                 <- the MaxUI repository (this folder is MinUI/gbads-maxui/; the repository folder must be named MinUI)
+      gba-ds/                <- cloned by the script, next to MinUI (rebuilt from scratch on every run: do not edit it)
 
     ./build-gbads.sh            # clone/refresh gba-ds at the pinned version, apply patches, build, package
     ./build-gbads.sh --prepare  # only clone and patch
@@ -32,7 +32,7 @@ Use a different workspace with `WORKSPACE=/path ./build-gbads.sh`.
 - `pak/`: `launch.sh`, `gba-ds.cfg`, `gamecontrollerdb.txt`
 - rcheevos v11.6.0 is fetched by tag at build time.
 
-The Game Switcher support is in your `minui.c` (patch `minui-gbads.patch`, delivered separately).
+The Game Switcher support is in the MaxUI frontend (`workspace/all/minui/minui.c`).
 
 ## Updating to a new gba-ds release
 
@@ -50,4 +50,4 @@ There is no ROM folder to fill: when MaxUI opens its Home the first time, and ev
 `gba-ds --sync-stubs` writes a tiny `<game>.gds` per supported game into `Roms/Game Boy Advance DS (GBADS)/` (it contains the
 path of the real ROM; the SD card is FAT, so there are no symlinks) and removes those of games that are gone. Saves and save
 states stay apart: `Saves/GBADS` and `.userdata/<platform>/GBADS` for GBA DS, the GBA emulator's own for GBA.
-The `minui.c` hook is `aplicar_gbads_lista.py` (delivered separately).
+The hook for this is in `workspace/all/minui/minui.c`.
