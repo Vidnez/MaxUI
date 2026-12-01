@@ -1,0 +1,1820 @@
+diff --git a/Makefile b/Makefile
+index c26040f..a77840c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -54,26 +54,34 @@ LIBS       := $(MGBA_BUILD)/libmgba.a $(ZLIB_A) -lSDL2 -lpthread -lm
+ WL_DIR     := third_party/wayland
+ WL_SRC     := $(WL_DIR)/drm-lease-v1-protocol.c
+ CORE_SRC   := src/emu.c src/patch.c src/mapcap.c src/profiles.c src/logo_masks.c
+-# RetroAchievements: rcheevos (MIT), vendored in third_party/rcheevos
+-RC_DIR     := third_party/rcheevos
+-RC_SRC     := $(wildcard $(RC_DIR)/src/*.c $(RC_DIR)/src/rapi/*.c $(RC_DIR)/src/rcheevos/*.c) $(RC_DIR)/src/rhash/md5.c
++# RetroAchievements (MaxUI): MaxUI's own module (src/maxra: the same account, cache and Smart Wi-Fi as its minarch),
++# on rcheevos v11.6.0 (MIT), vendored in third_party/rcheevos11
++RC_DIR     := third_party/rcheevos11
++RC_SRC     := $(addprefix $(RC_DIR)/src/, rc_client.c rc_compat.c rc_util.c rc_version.c rc_libretro.c \
++              rapi/rc_api_common.c rapi/rc_api_info.c rapi/rc_api_runtime.c rapi/rc_api_user.c rapi/rc_api_editor.c \
++              rcheevos/alloc.c rcheevos/condition.c rcheevos/condset.c rcheevos/consoleinfo.c rcheevos/format.c \
++              rcheevos/lboard.c rcheevos/memref.c rcheevos/operand.c rcheevos/rc_validate.c rcheevos/richpresence.c \
++              rcheevos/runtime.c rcheevos/runtime_progress.c rcheevos/trigger.c rcheevos/value.c \
++              rhash/aes.c rhash/cdreader.c rhash/hash.c rhash/md5.c)
+ RC_OBJ     := $(patsubst $(RC_DIR)/src/%.c,$(OUT)/rcheevos/%.o,$(RC_SRC))
++RA_DEFS    := -DRC_DISABLE_LUA -DRC_CLIENT_SUPPORTS_HASH
++RA_INC     := -I$(RC_DIR)/include -I$(RC_DIR)/src -I$(RC_DIR)/src/rapi -I$(RC_DIR)/src/rcheevos -I$(RC_DIR)/src/rhash -Isrc/maxra
+ # WebP logos: libwebp's decoder (BSD), vendored in third_party/libwebp
+ WEBP_DIR   := third_party/libwebp
+ WEBP_SRC   := $(wildcard $(WEBP_DIR)/src/dec/*.c $(WEBP_DIR)/src/dsp/*.c $(WEBP_DIR)/src/utils/*.c)
+ WEBP_OBJ   := $(patsubst $(WEBP_DIR)/src/%.c,$(OUT)/libwebp/%.o,$(WEBP_SRC))
+ 
+-APP_SRC    := src/main.c src/config.c src/i18n.c src/i18n_data.c src/font.c src/ui.c src/library.c src/mapper.c src/hotkeys.c src/folderpick.c src/game.c src/paths.c src/image.c src/brand_data.c src/bezel.c src/bezel_logo.c src/logo.c src/cheats.c src/esinteg.c src/textfont.c src/pixfont.c src/fonts_data.c src/ra.c src/http.c src/sha256.c src/update.c src/clocks.c src/drmlease.c $(WL_SRC) $(CORE_SRC)
++APP_SRC    := src/main.c src/config.c src/i18n.c src/i18n_data.c src/font.c src/ui.c src/library.c src/mapper.c src/hotkeys.c src/folderpick.c src/game.c src/mxmenu.c src/paths.c src/image.c src/brand_data.c src/bezel.c src/bezel_logo.c src/logo.c src/cheats.c src/esinteg.c src/textfont.c src/pixfont.c src/fonts_data.c src/http.c src/sha256.c src/update.c src/clocks.c src/drmlease.c $(WL_SRC) $(CORE_SRC)
+ 
+ all: $(OUT)/gba-ds
+ 
+-$(OUT)/gba-ds: $(APP_SRC) src/*.h $(WL_DIR)/*.h VERSION $(MGBA_BUILD)/libmgba.a $(RC_OBJ) $(WEBP_OBJ) $(RZSTD_OBJ)
++$(OUT)/gba-ds: $(APP_SRC) src/*.h src/maxra/* $(WL_DIR)/*.h VERSION $(MGBA_BUILD)/libmgba.a $(RC_OBJ) $(WEBP_OBJ) $(RZSTD_OBJ)
+ 	@mkdir -p $(OUT)
+-	$(CC) $(CFLAGS) -DGBADS_RA -I$(WL_DIR) -I$(RC_DIR)/include -I$(RC_DIR)/src -I$(WEBP_DIR) -o $@ $(APP_SRC) $(RC_OBJ) $(WEBP_OBJ) $(RZSTD_OBJ) $(LDFLAGS) $(LIBS)
++	$(CC) $(CFLAGS) $(RA_INC) $(RA_DEFS) -DRA_STANDALONE -I$(WL_DIR) -I$(WEBP_DIR) -o $@ $(APP_SRC) src/maxra/maxra.c $(RC_OBJ) $(WEBP_OBJ) $(RZSTD_OBJ) $(LDFLAGS) $(LIBS)
+ 
+ $(OUT)/rcheevos/%.o: $(RC_DIR)/src/%.c $(wildcard $(RC_DIR)/include/*.h)
+ 	@mkdir -p $(dir $@)
+-	$(CC) $(OPTFLAGS) -std=gnu11 -I$(RC_DIR)/include -c $< -o $@
++	$(CC) $(OPTFLAGS) -std=gnu11 $(RA_INC) $(RA_DEFS) -c $< -o $@
+ 
+ $(OUT)/libwebp/%.o: $(WEBP_DIR)/src/%.c
+ 	@mkdir -p $(dir $@)
+diff --git a/src/cheats.c b/src/cheats.c
+index 5c274dc..b619a4f 100644
+--- a/src/cheats.c
++++ b/src/cheats.c
+@@ -7,7 +7,16 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <unistd.h>
+ #include <sys/stat.h>
++#ifndef MAX_PATH
++#define MAX_PATH 1024
++#endif
++#define CheatFile CF_File
++#include "maxra/cheatfiles.h"
++#undef CheatFile
++
++
+ 
+ /* ---------------------------------------------------------------- names */
+ 
+@@ -259,42 +268,27 @@ static void parse_file(Cheats* c, int fileIdx) {
+ 
+ /* ---------------------------------------------------------------- prefs */
+ 
++/* <state_dir>/<game>.cheats, the format of minarch (and of MaxUI's Game Switcher, which edits the same file):
++ * one line per cheat that is on, "<name>\t100", with "[<type>] " before the name when it is not a "Normal" one. */
+ static const char* file_name(const char* path) {
+ 	const char* b = strrchr(path, '/');
+ 	return b ? b + 1 : path;
+ }
+ 
+-/* <state_dir>/<game>.cheats: a header line, then "<cht file name>\t<desc>"
+- * for each cheat that is on. Cheats of one file with the same description are
+- * told apart by "\t#k" after the description (k counting from 0 among them);
+- * a line without it (older versions', or a cheat whose description is its
+- * file's only one) means every cheat with that description. */
+-static int same_before(const Cheats* c, int i) {
+-	int k = 0;
+-	for (int j = 0; j < i; ++j) {
+-		if (c->items[j].file == c->items[i].file && !strcmp(c->items[j].desc, c->items[i].desc)) ++k;
+-	}
+-	return k;
+-}
+-static bool has_same_after(const Cheats* c, int i) {
+-	for (int j = 0; j < c->n; ++j) {
+-		if (j != i && c->items[j].file == c->items[i].file && !strcmp(c->items[j].desc, c->items[i].desc)) return true;
+-	}
+-	return false;
+-}
++static bool is_normal(const char* label) { return !strcmp(label, CF_NORMAL) || !strcmp(label, "Cheats"); }
+ 
+ void cheats_save(const Cheats* c) {
+ 	if (!c->prefs[0] || !c->n) return;
+ 	FILE* f = fopen(c->prefs, "w");
+ 	if (!f) return;
+-	fprintf(f, "# gba-ds cheats that are on: cht file<TAB>description[<TAB>#n for one of several with that description]\n");
+ 	for (int i = 0; i < c->n; ++i) {
+ 		if (!c->items[i].on) continue;
+-		fprintf(f, "%s\t%s", file_name(c->files[c->items[i].file].path), c->items[i].desc);
+-		if (has_same_after(c, i)) fprintf(f, "\t#%d", same_before(c, i));
+-		fputc('\n', f);
++		const char* label = c->files[c->items[i].file].label;
++		if (is_normal(label)) fprintf(f, "%s\t100\n", c->items[i].desc);
++		else fprintf(f, "[%s] %s\t100\n", label, c->items[i].desc);
+ 	}
+ 	fclose(f);
++	sync();
+ }
+ 
+ static void load_prefs(Cheats* c) {
+@@ -303,23 +297,21 @@ static void load_prefs(Cheats* c) {
+ 	for (int i = 0; i < c->n; ++i) c->items[i].on = false;
+ 	char line[1400];
+ 	while (fgets(line, sizeof(line), f)) {
+-		if (line[0] == '#') continue;
+ 		line[strcspn(line, "\r\n")] = 0;
+-		char* tab = strchr(line, '\t');
+-		if (!tab) continue;
++		char* tab = strrchr(line, '\t');
++		if (!tab || tab[1] != '1') continue; /* "on" is the first flag */
+ 		*tab = 0;
+-		char* desc = tab + 1;
+-		int which = -1; /* every cheat with this description */
+-		char* mark = strrchr(desc, '\t');
+-		if (mark && mark[1] == '#' && mark[2] >= '0' && mark[2] <= '9' && strspn(mark + 2, "0123456789") == strlen(mark + 2)) {
+-			which = atoi(mark + 2);
+-			*mark = 0;
++		const char* name = line;
++		const char* want = NULL;
++		size_t wl = 0;
++		if (line[0] == '[') {
++			const char* e = strstr(line, "] ");
++			if (e) { want = line + 1; wl = (size_t) (e - want); name = e + 2; }
+ 		}
+ 		for (int i = 0; i < c->n; ++i) {
+-			if (!strcmp(c->items[i].desc, desc) && !strcmp(file_name(c->files[c->items[i].file].path), line) &&
+-			    (which < 0 || same_before(c, i) == which)) {
+-				c->items[i].on = true;
+-			}
++			const char* label = c->files[c->items[i].file].label;
++			bool typeOk = want ? (strlen(label) == wl && !strncmp(label, want, wl)) : is_normal(label);
++			if (typeOk && !strcmp(c->items[i].desc, name)) c->items[i].on = true;
+ 		}
+ 	}
+ 	fclose(f);
+@@ -341,9 +333,29 @@ void cheats_load(Cheats* c, const Config* cfg, const char* romPath, const char*
+ 	/* GBA DS's own cheats folder (gba-ds/cheats), then cheat_dir's folders */
+ 	snprintf(dirs, sizeof(dirs), "%s/cheats:%s", cfg->assetDir, cfg->cheatDir);
+ #endif
+-	char* save;
+-	for (char* d = strtok_r(dirs, ":", &save); d; d = strtok_r(NULL, ":", &save)) scan(&s, d, 0);
+-	qsort(c->files, c->nFiles, sizeof(*c->files), cmp_files);
++	const char* sd = getenv("SDCARD_PATH");
++	if (sd && sd[0]) { /* MaxUI: the same search as minarch and the Game Switcher (Cheats/GBA, Saves/Cheats/GBA) */
++		char title[256];
++		snprintf(title, sizeof(title), "%s", file_name(romPath));
++		char* dot = strrchr(title, '.');
++		if (dot) *dot = 0;
++		const char* folders[2] = { "GBADS", "GBA" };
++		CF_File found[CF_MAX_SETS];
++		int nf = CF_gather(title, folders, sd, found, CF_MAX_SETS);
++		for (int i = 0; i < nf && c->nFiles < CHEAT_MAX_FILES; ++i) {
++			CheatFile* f = &c->files[c->nFiles++];
++			snprintf(f->path, sizeof(f->path), "%s", found[i].path);
++			snprintf(f->label, sizeof(f->label), "%s", found[i].label);
++			f->type = !strcmp(found[i].label, "Action Replay") || !strcmp(found[i].label, "Pro Action Replay") ? EMU_CHEAT_ACTION_REPLAY
++				: !strcmp(found[i].label, "GameShark") ? EMU_CHEAT_GAMESHARK
++				: !strcmp(found[i].label, "CodeBreaker") ? EMU_CHEAT_CODEBREAKER : EMU_CHEAT_DETECT;
++		}
++	}
++	if (!c->nFiles) {
++		char* save;
++		for (char* d = strtok_r(dirs, ":", &save); d; d = strtok_r(NULL, ":", &save)) scan(&s, d, 0);
++		qsort(c->files, c->nFiles, sizeof(*c->files), cmp_files);
++	}
+ 	for (int i = 0; i < c->nFiles; ++i) parse_file(c, i);
+ 	load_prefs(c);
+ 	fprintf(stderr, "cheats: %d in %d file(s) for \"%s\"\n", c->n, c->nFiles, s.romTitle);
+diff --git a/src/config.c b/src/config.c
+index b245616..dca900a 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -429,7 +429,7 @@ void config_usage(const char* argv0) {
+ 	        "  --cheat-dir=DIR[:DIR]  RetroArch .cht folders (/config/retroarch/cheats:...)\n"
+ 	        "  --patch-dir=DIR        patches, a folder per game (default: patches beside the app)\n"
+ 	        "  --screenshot-dir=DIR   where Take Screenshot saves (/storage/roms/screenshots)\n"
+-	        "  --layout=auto|span-h|span-v|dual|single   screen arrangement (auto)\n"
++	        "  --layout=auto|span-h|span-v|dual|single|stack   screen arrangement (auto)\n"
+ 	        "  --swap                 show the map on the first screen\n"
+ 	        "  --touch-screen=first|second   which screen has the touch panel (second)\n"
+ 	        "  --touch-map=window|screen     touch coordinates span the window or one screen\n"
+diff --git a/src/emu.c b/src/emu.c
+index 657b7e9..2818843 100644
+--- a/src/emu.c
++++ b/src/emu.c
+@@ -338,6 +338,18 @@ uint8_t* emu_rom_read_played(const char* path, size_t* size, int* patch, char* p
+  * the sunlight the games are given is a setting (solar_level, 0-10, as
+  * mGBA's own levels). Every core reads it: the game, the hidden copies, the
+  * logo's. */
++/* MaxUI: mGBA's options from the pause menu's Emulator list (solar: see sun_set in game.c, the sun sensor's level) */
++EmuOpts emuOpts = { .solar = 0, .opposing = false, .lowpass = false, .lpRange = 60, .idle = 1 };
++
++void emu_apply_options(Emu* e) {
++	if (!e->core) return;
++	mCoreConfigSetIntValue(&e->core->config, "allowOpposingDirections", emuOpts.opposing ? 1 : 0);
++	e->core->reloadConfigOption(e->core, "allowOpposingDirections", NULL);
++	static const char* const idle[] = { "ignore", "remove", "detect" };
++	mCoreConfigSetValue(&e->core->config, "idleOptimization", idle[emuOpts.idle < 0 ? 0 : emuOpts.idle > 2 ? 2 : emuOpts.idle]);
++	e->core->reloadConfigOption(e->core, "idleOptimization", NULL);
++}
++
+ int emu_solar_level = 6;
+ static void lux_sample(struct GBALuminanceSource* lux) {
+ 	(void) lux;
+@@ -529,7 +541,9 @@ bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio) {
+ 	}
+ 	mCoreInitConfig(e->core, NULL);
+ 	struct mCoreOptions opts = { .useBios = false, .volume = 0x100, .audioBuffers = 1024 };
++	opts.skipBios = emuOpts.skipBios;
+ 	mCoreConfigLoadDefaults(&e->core->config, &opts);
++	mCoreConfigSetDefaultIntValue(&e->core->config, "gba.forceGbp", emuOpts.gbp ? 1 : 0);
+ 	if (e->platform == mPLATFORM_GB) {
+ 		/* A Game Boy or Game Boy Color game as the GBA itself played it (issue #77): on the GBA's
+ 		 * Game Boy Color hardware (AGB), whatever the cartridge (not as a plain DMG, and not as a
+@@ -633,25 +647,27 @@ bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio) {
+ 			fprintf(stderr, "warning: cannot open save file %s\n", savePath);
+ 		}
+ 	}
+-	if (emu_bios_path[0] && e->platform == mPLATFORM_GBA) { /* the player's own BIOS (issue #78), started past its logo as the built-in one is */
++	const char* biosFile = emuOpts.useBios && emuOpts.biosPath[0] ? emuOpts.biosPath : emu_bios_path; /* (MaxUI: the Emulator list's BIOS, else Settings > System's) */
++	if (biosFile[0] && e->platform == mPLATFORM_GBA) { /* the player's own BIOS (issue #78), started past its logo as the built-in one is */
+ 		pthread_mutex_lock(&biosLock);
+-		if (!biosData || strcmp(biosDataPath, emu_bios_path)) {
++		if (!biosData || strcmp(biosDataPath, biosFile)) {
+ 			BiosFile why;
+-			uint8_t* b = bios_read(emu_bios_path, &why);
++			uint8_t* b = bios_read(biosFile, &why);
+ 			if (b) { /* (an earlier one stays mapped by cores still open: kept, not freed) */
+ 				biosData = b;
+-				snprintf(biosDataPath, sizeof(biosDataPath), "%s", emu_bios_path);
++				snprintf(biosDataPath, sizeof(biosDataPath), "%s", biosFile);
+ 			} else {
+-				fprintf(stderr, "GBA BIOS %s: not used (%d)\n", emu_bios_path, (int) why);
++				fprintf(stderr, "GBA BIOS %s: not used (%d)\n", biosFile, (int) why);
+ 			}
+ 		}
+-		struct VFile* bvf = biosData && !strcmp(biosDataPath, emu_bios_path) ? VFileFromConstMemory(biosData, GBA_SIZE_BIOS) : NULL;
++		struct VFile* bvf = biosData && !strcmp(biosDataPath, biosFile) ? VFileFromConstMemory(biosData, GBA_SIZE_BIOS) : NULL;
+ 		pthread_mutex_unlock(&biosLock);
+ 		if (bvf) {
+-			e->core->opts.skipBios = true;
++			e->core->opts.skipBios = emuOpts.useBios ? emuOpts.skipBios : true;
+ 			e->core->loadBIOS(e->core, bvf, 0);
+ 		}
+ 	}
++	emu_apply_options(e);
+ 	e->core->reset(e->core);
+ 	if (e->gbBorder) gb_border_snapshot(e);
+ 
+@@ -1294,7 +1310,19 @@ size_t emu_audio_read(Emu* e, int16_t* out, size_t maxFrames) {
+ 	if (!ab) {
+ 		return 0;
+ 	}
+-	return mAudioBufferRead(ab, out, maxFrames);
++	size_t n = mAudioBufferRead(ab, out, maxFrames);
++	if (emuOpts.lowpass && n) {
++		/* single-pole low-pass, as mGBA's libretro core (6 dB/octave) */
++		static int32_t pl, pr;
++		int32_t a = (emuOpts.lpRange * 0x10000) / 100, b = 0x10000 - a;
++		for (size_t i = 0; i < n; ++i) {
++			pl = (pl * a + out[2 * i] * b) >> 16;
++			pr = (pr * a + out[2 * i + 1] * b) >> 16;
++			out[2 * i] = (int16_t) pl;
++			out[2 * i + 1] = (int16_t) pr;
++		}
++	}
++	return n;
+ }
+ 
+ unsigned emu_audio_rate(Emu* e) {
+diff --git a/src/emu.h b/src/emu.h
+index bd8d628..415c83a 100644
+--- a/src/emu.h
++++ b/src/emu.h
+@@ -82,6 +82,21 @@ typedef struct Emu {
+ 	volatile bool* cancel;
+ } Emu;
+ 
++/* mGBA's own options (what the libretro core offers; set from the pause menu's Emulator list) */
++typedef struct EmuOpts {
++	int solar;        /* solar sensor level 0..10 (Boktai) */
++	bool opposing;    /* allow Left+Right / Up+Down together */
++	bool lowpass;     /* audio low-pass filter */
++	int lpRange;      /* its range, percent */
++	bool useBios;     /* the real GBA BIOS (biosPath), when found: from the next game */
++	bool skipBios;    /* skip its intro: from the next game */
++	int idle;         /* idle loop removal: 0 don't, 1 remove known, 2 detect and remove */
++	bool gbp;         /* Game Boy Player features: from the next game */
++	char biosPath[512];
++} EmuOpts;
++extern EmuOpts emuOpts;
++void emu_apply_options(Emu* e); /* the ones that take effect at once */
++
+ /* savePath may be NULL (no battery save attached). */
+ bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio);
+ /* While on, this thread's emu_open loads the ROM file as it is: no patch
+diff --git a/src/game.c b/src/game.c
+index 1bae9cf..74b3e64 100644
+--- a/src/game.c
++++ b/src/game.c
+@@ -100,6 +100,8 @@ static int current_cpu(void) {
+ #define FF_MAX_RUNS 30 /* fast-forward at Max: at most this many frames a display frame */
+ 
+ static Config* cfg;
++#include "mxmenu.h"
++static bool mxOn(void);
+ static Emu emu;
+ 
+ /* ------------------------------------------------- frame buffer (option)
+@@ -1199,6 +1201,25 @@ typedef struct {
+ static SlowFrame slowWorst;
+ static int slowCount;
+ 
++/* (MaxUI) |adj| sample frames of a chunk repeated (adj > 0) or dropped (adj < 0), evenly spread: too little to hear */
++static int mx_audio_stretch(int16_t* buf, int frames, int adj) {
++	static int16_t tmp[8192 * 2 + 64];
++	int n = adj < 0 ? -adj : adj;
++	if (!n || frames < 8 || frames > 8192) return frames;
++	int every = frames / (n + 1), o = 0, done = 0;
++	if (every < 2) return frames;
++	for (int k = 0; k < frames; ++k) {
++		bool mark = done < n && (k + 1) % every == 0;
++		if (adj < 0 && mark) {
++			++done;
++			continue;
++		}
++		tmp[o * 2] = buf[k * 2], tmp[o * 2 + 1] = buf[k * 2 + 1], ++o;
++		if (adj > 0 && mark) tmp[o * 2] = buf[k * 2], tmp[o * 2 + 1] = buf[k * 2 + 1], ++o, ++done;
++	}
++	memcpy(buf, tmp, (size_t) o * 4);
++	return o;
++}
+ /* Stalls (issue #50): a loop iteration over STALL_MS from top to top, any
+  * build, no GBADS_DEBUG needed. Each part of the iteration is timed, the
+  * wait before the frame and the sleep after it included (slow frames above
+@@ -1606,12 +1627,13 @@ static void cheats_sync(void) {
+ 	else cheats_apply(&cheats, &emu);
+ }
+ 
++static void mxra_reset(void);
+ static void restart_game(void) {
+ 	fprintf(stderr, "game restarted\n");
+ 	emu_reset(&emu);
+ 	aheadReady = false;
+ 	bug_reset();
+-	ra_reset();
++	mxra_reset();
+ 	mapShownIdx = -1; /* back to the logo until the next map */
+ }
+ 
+@@ -4172,7 +4194,7 @@ static void draw_menu(void) {
+ 		ui_fill_round(scr, t, C_BTN_EDGE, rad);
+ 		ui_label(scr, t.x + t.w / 2, t.y + t.h / 2, cap, "Achievements", (SDL_Color) { 20, 16, 36, 255 });
+ 		ra_list_draw(scr, ach_area(scr));
+-		if (nScreens > 1) {
++		if (nScreens > 1 && !ui_stack()) {
+ 			int o = ui_other_screen();
+ 			draw_paused_label(o);
+ 		}
+@@ -4185,7 +4207,7 @@ static void draw_menu(void) {
+ 	}
+ 	if (noteOpen) {
+ 		draw_note(scr);
+-		if (nScreens > 1) {
++		if (nScreens > 1 && !ui_stack()) {
+ 			int o = ui_other_screen();
+ 			draw_paused_label(o);
+ 		}
+@@ -4207,7 +4229,7 @@ static void draw_menu(void) {
+ 	}
+ 	if (cheatsOpen) {
+ 		draw_cheats(scr);
+-		if (nScreens > 1) {
++		if (nScreens > 1 && !ui_stack()) {
+ 			int o = ui_other_screen();
+ 			draw_paused_label(o);
+ 		}
+@@ -4316,7 +4338,7 @@ static void draw_menu(void) {
+ 		/* (the last item is always a whole row: Close GBA DS, Show FPS...) */
+ 		ui_font_text(scr, TF_BOLD, screens[scr].rect.w / 2, last.y + last.h + mg.h * 3 / 5, nc, menuNote, C_GOLD, 0);
+ 	}
+-	if (nScreens > 1) {
++	if (nScreens > 1 && !ui_stack()) {
+ 		int o = ui_other_screen();
+ 		draw_paused_label(o);
+ 	}
+@@ -6047,6 +6069,7 @@ static void sun_load(void) {
+ 		if (fscanf(f, "%d", &n) == 1) v = n;
+ 		fclose(f);
+ 	}
++	if (mxOn()) v = emuOpts.solar; /* (MaxUI: the Emulator list's Solar Sensor Level) */
+ 	sun_set(v);
+ 	fprintf(stderr, "sun: level %d\n", sunLevel);
+ }
+@@ -6997,6 +7020,10 @@ static void note_done(bool keep) {
+ 	}
+ }
+ 
++static void mx_host_init(void);
++static void draw_game(void);
++static MxHost mxHost;
++static bool mxSnapDone;
+ /* GB-6, GB-7: what a Game Boy game's colour settings come to for this game, as written beside its
+  * resume point ("-" for a setting that does nothing to it); a resume point made with other colours
+  * would bring them back (its palette RAM), so it isn't loaded */
+@@ -7025,13 +7052,22 @@ static bool gb_resume_matches(void) {
+ 	return !strcmp(want, have);
+ }
+ 
++static void mx_snap_clean(void);
+ static void auto_save(void) {
+ #ifdef __ANDROID__
+ 	if (!cfg->autoSave && !android_relayout_save()) return; /* (issue #90: a restart for a display keeps the place) */
+ #else
+ 	if (!cfg->autoSave) return;
+ #endif
++	if (mxOn() && !(menuOpen && mxSnapDone)) {
++		mx_snap_clean();
++	}
+ 	if (state_save(gp.autoState)) {
++		if (mxOn()) {
++			char b[1400];
++			snprintf(b, sizeof(b), "%s.bmp", gp.autoState);
++			mx_snapshot_save(b);
++		}
+ 		if (emu_is_gb(&emu)) {
+ 			char key[40], path[1100];
+ 			gb_colours_key(key, sizeof(key));
+@@ -8037,7 +8073,7 @@ static bool shotPending; /* Take Screenshot: capture the next frame drawn */
+ 
+ static void draw_osd(void) {
+ 	const char* osd = ui_osd_text();
+-	if (!osd || menuOpen || shotPending || barShown > 0) return; /* (the quick bar shows it) */
++	if (!osd || menuOpen || shotPending || barShown > 0 || mxOn()) return; /* (MaxUI has its own notices) */ /* (the quick bar shows it) */
+ 	int s = ui_touch_screen();
+ 	SDL_Rect r = screens[s].rect;
+ 	bool gameHere = nScreens == 1 || s == game_screen() || !((mc || logoOnly) && cfg->map);
+@@ -8199,7 +8235,12 @@ static void draw_game(void) {
+ 				ui_fill(s, img, (SDL_Color) { 0, 0, 0, 150 });
+ 			}
+ 			if (overlay_on(s)) draw_overlay(s, 0);
+-			if (cfg->showFps) {
++			if (cfg->showFps && mxOn()) {
++				/* minarch's debug HUD, in the corners of the game's picture */
++				SDL_Rect img = ui_image_rect(s, GBA_W, GBA_H, cfg->scale);
++				img.x += screens[s].rect.x, img.y += screens[s].rect.y;
++				mx_debug_hud(ui_ren(0), img, GBA_W, GBA_H, (double) img.w / GBA_W, fps, 59.73 * speedPct / 100.0);
++			} else if (cfg->showFps) {
+ 				/* sized to sit in the empty band above the picture */
+ 				char buf[48];
+ 				snprintf(buf, sizeof(buf), "%.1f FPS  %d%%", fps, (int) (speedPct + 0.5));
+@@ -8293,6 +8334,600 @@ static void open_menu(void) {
+ 	menuPressed = -1;
+ 	menuNote[0] = 0;
+ 	armedItem = -1;
++	if (mxOn()) mx_host_init(), mx_open(&mxHost), mxSnapDone = false;
++
++}
++
++static bool mxOn(void) { return ui_stack(); }
++
++/* ---- RetroAchievements (MaxUI's module: its account, cache, Smart Wi-Fi and notices as minarch's) ---- */
++#include "maxra/maxra.h"
++static bool mxraInit, mxraGame;
++static uint8_t* mxraRom;
++static RA_Ach* mxraList;
++static MxAch* mxraView;
++static int mxraN, mxraUnl;
++static void* mxra_mem(unsigned id) { (void) id; return NULL; }
++static size_t mxra_size(unsigned id) { (void) id; return 0; }
++static void mxra_start(Emu* e, const char* rom) {
++	if (!mxraInit) {
++		RA_Core core = { mxra_mem, mxra_size, mx_notice, mx_ra_toast };
++		RA_init(&core);
++		mxraInit = true;
++	}
++	if (getenv("GBADS_RA_FAKE")) { mx_ra_toast("Fake Achievement With A Rather Long Title", " (5)", "", 1); mx_ra_toast("Game", "", "", 2); }
++	if (!RA_isActive()) return;
++	static struct retro_memory_descriptor d[3];
++	memset(d, 0, sizeof(d));
++	int n = 0;
++	size_t sz = 0;
++	uint8_t* p = emu_memory(e, 2, &sz);
++	if (p && sz) d[n++] = (struct retro_memory_descriptor) { RETRO_MEMDESC_SYSTEM_RAM, p, 0, 0x02000000, 0, 0, sz, NULL };
++	sz = 0; p = emu_memory(e, 3, &sz);
++	if (p && sz) d[n++] = (struct retro_memory_descriptor) { RETRO_MEMDESC_SYSTEM_RAM, p, 0, 0x03000000, 0, 0, sz, NULL };
++	sz = 0; p = emu_memory(e, 0xE, &sz);
++	if (p && sz) d[n++] = (struct retro_memory_descriptor) { RETRO_MEMDESC_SAVE_RAM, p, 0, 0x0E000000, 0, 0, sz, NULL };
++	struct retro_memory_map mm = { d, (unsigned) n };
++	RA_setMemoryMap(&mm);
++	RA_setGamePath(getenv("GBADS_STUB") ? getenv("GBADS_STUB") : rom); /* (the path MaxUI lists: a .gds stub) */
++	size_t rs = 0;
++	free(mxraRom);
++	mxraRom = emu_rom_read_all(rom, &rs);
++	if (mxraRom && rs) { RA_loadGame("GBA", rom, mxraRom, rs); mxraGame = true; }
++}
++/* gba-ds --ra-fetch ROM: downloads the achievements of the game without opening it (the Game Switcher's list), as minarch.elf --ra-fetch */
++static void mxra_quiet_toast(const char* t, const char* s, const char* b, int k) { (void) t; (void) s; (void) b; (void) k; }
++static void mxra_quiet_notice(const char* t) { (void) t; }
++int gbads_ra_fetch(const char* rom) {
++	RA_Core core = { NULL, NULL, mxra_quiet_notice, mxra_quiet_toast };
++	RA_setHeadless();
++	RA_init(&core);
++	if (!RA_isActive()) return 2;
++	size_t rs = 0;
++	uint8_t* data = emu_rom_read_all(rom, &rs);
++	if (!data || !rs) return 3;
++	RA_setGamePath(getenv("GBADS_STUB") ? getenv("GBADS_STUB") : rom); /* (the path MaxUI lists: a .gds stub) */
++	RA_loadGame("GBA", rom, data, rs);
++	for (int i = 0; i < 800 && !RA_loadState(); i++) { /* up to ~40 s */
++		RA_frame();
++		usleep(50000);
++	}
++	int ok = RA_loadState() == 1;
++	RA_quit();
++	free(data);
++	return ok ? 0 : 4;
++}
++static void mxra_frame(void) { if (mxraGame) RA_frame(); }
++static void mxra_reset(void) { if (mxraGame) RA_reset(); }
++static void mxra_end(void) {
++	if (mxraInit) RA_quit(); /* waits for the uploads and releases Smart Wi-Fi */
++	mxraGame = false; mxraInit = false;
++	free(mxraRom); mxraRom = NULL;
++	free(mxraList); mxraList = NULL;
++	free(mxraView); mxraView = NULL;
++}
++static int mx_ach_item(MxList* l, int i) {
++	(void) l; (void) i;
++	if (getenv("GBADS_RA_FAKE")) {
++		static MxAch fk[12];
++		static char tt[12][40];
++		for (int k = 0; k < 12; ++k) { snprintf(tt[k], 40, "Achievement number %d", k + 1); fk[k] = (MxAch) { tt[k], "Defeat the boss without taking any damage while holding the item", "", 5 * (k + 1), k < 4, 1700000000 }; }
++		mx_ach_open(fk, 12, 4);
++		return MX_NONE;
++	}
++	if (!mxraInit || !RA_isActive()) { mx_message("RetroAchievements is off.\nLog in from MaxUI Options."); return MX_NONE; }
++	free(mxraList); free(mxraView);
++	mxraList = calloc(512, sizeof(RA_Ach));
++	mxraView = calloc(512, sizeof(MxAch));
++	mxraN = mxraList && mxraView ? RA_getAchievements(mxraList, 512, &mxraUnl) : 0;
++	if (mxraN <= 0) { mx_message("No achievements for this game."); return MX_NONE; }
++	for (int k = 0; k < mxraN; ++k)
++		mxraView[k] = (MxAch) { mxraList[k].title, mxraList[k].desc, mxraList[k].badge, mxraList[k].points, mxraList[k].unlocked, (long) mxraList[k].when };
++	mx_ach_open(mxraView, mxraN, mxraUnl);
++	return MX_NONE;
++}
++/* ---- MaxUI's Options (the lists minarch has: Frontend, Emulator, Controls, Shortcuts, Save Changes) ---- */
++static const char* const mxl_shader[] = { "Off", "LCD Grid", "Scanlines", "Soft Cells", "Subpixels Light", "Subpixels", "Subpixels Strong", NULL };
++static bool mxDispLive; /* the game's pictures exist: a changed shader / colour setting is applied now */
++/* Frontend > Shader, Color Correction, LCD Ghosting (and what a loaded config sets): upstream's Display settings,
++ * applied without writing gba-ds.cfg (Save Changes keeps them, as for every MaxUI option) */
++static void mx_display_apply(int oldShader, bool oldColor) {
++	if (cfg->shader < 0 || cfg->shader >= SH_COUNT) cfg->shader = SH_OFF;
++	if (cfg->shader != SH_OFF) cfg->shaderLast = cfg->shader;
++	if (!mxDispLive) return;
++	ui_shader(cfg->shader);
++	ghostHave = false;
++	if (cfg->colorCorrection != oldColor) ui_color_correction(cfg->colorCorrection);
++	if (cfg->colorCorrection != oldColor || oldShader >= SH_SUB_LIGHT || cfg->shader >= SH_SUB_LIGHT) rebuild_textures();
++}
++/* the picture of a state's slot: the game as it is, without the Shader's pattern and LCD Ghosting (Color Correction stays), then the screen drawn as usual again */
++static void mx_snap_clean(void) {
++	int sh = cfg->shader;
++	bool gh = cfg->ghosting;
++	if (sh != SH_OFF || gh) {
++		cfg->shader = SH_OFF, cfg->ghosting = false;
++		mx_display_apply(sh, cfg->colorCorrection);
++	}
++	ui_clear();
++	draw_game();
++	mx_capture(ui_ren(0));
++	if (sh != SH_OFF || gh) {
++		cfg->shader = sh, cfg->ghosting = gh;
++		mx_display_apply(SH_OFF, cfg->colorCorrection);
++		ui_clear();
++		draw_game();
++	}
++}
++static const char* const mxl_disen[] = { "Disable", "Enable", NULL };
++static const char* const mxl_offon[] = { "Off", "On", NULL };
++static const char* const mxl_noyes[] = { "No", "Yes", NULL };
++static const char* const mxl_dien[] = { "Disabled", "Enabled", NULL };
++static const char* const mxl_ff[] = { "None", "2x", "3x", "4x", "5x", "6x", "7x", "8x", NULL };
++static const char* const mxl_solar[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", NULL };
++static const char* const mxl_range[] = { "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", NULL };
++static const char* const mxl_idle[] = { "Don't Remove", "Remove Known", "Detect and Remove", NULL };
++
++/* the pad buttons the labels stand for (label n is mx_button_labels[n], 1..16) */
++static const int mxLblDev[16] = { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y, B_START, B_SELECT, B_L, B_R, B_L2, B_R2, B_L3, B_R3 };
++static const unsigned mxCtlKey[10] = { K_UP, K_DOWN, K_LEFT, K_RIGHT, K_A, K_B, K_START, K_SELECT, K_L, K_R };
++static const int mxCtlDef[10] = { 1, 2, 3, 4, 5, 6, 9, 10, 11, 12 };
++static int mxCtl[10] = { 1, 2, 3, 4, 5, 6, 9, 10, 11, 12 };
++enum { SC_SAVE, SC_LOAD, SC_RESET, SC_SAVEQUIT, SC_EFFECT, SC_TOGGLE_FF, SC_HOLD_FF, SC_GUIDE, SC_COUNT };
++static int mxSc[SC_COUNT];
++static int mxFfIdx = 3; /* Max FF Speed: 4x */
++static bool mxFfToggle, mxReloaded;
++
++static bool mx_label_held(int v) {
++	if (v <= 0) return false;
++	int dev = mxLblDev[(v - 1) % MX_LOCAL_BUTTONS];
++	return HELD(dev) && btnNow[B_HOME] == (v > MX_LOCAL_BUTTONS);
++}
++static int mx_ff_runs(void) { return mxFfIdx <= 0 ? 8 : mxFfIdx + 1; }
++
++static int mx_slot_exists(int s) { return s >= 1 && s <= 8 && file_exists(gp.slot[s]); }
++static const char* mx_slot_bmp(int s) {
++	static char b[1400];
++	snprintf(b, sizeof(b), "%s.bmp", gp.slot[s]);
++	return b;
++}
++
++static const char* const mxl_layout[] = { "Integer Scaling", "2.5x", NULL };
++static const char* const mxl_l2[] = { "Layout", "Toggle View", NULL };
++static const char* const mxl_hints[] = { "Show", "Hide", "Dim", NULL };
++static int mxL2View; /* L2 while playing: 0 changes the layout, 1 turns the second screen's page or view (the Contextual Toggle: only where the game has something to turn) */
++static bool mx_l2_is_view(void) { return mxL2View == 1 && cfg->toggle && toggle_supported(); }
++static int mxHints = 2; /* Button Hints: 0 show, 1 hide, 2 dim after 30 s (default) */
++static void mx_hints_apply(void) { mx_hints_mode(mxHints == 0 ? 1 : mxHints == 1 ? 2 : 0); }
++
++enum { FE_SHADER, FE_COLOR, FE_GHOST, FE_LAYOUT, FE_SWAP, FE_TOGGLE, FE_AUTOROT, FE_L2, FE_HINTS, FE_DEBUG, FE_MAXFF, FE_COUNT };
++static MxItem feItems[FE_COUNT + 1] = {
++	[FE_SHADER] = { "Shader", "A pattern over every pixel, on both screens:\nLCD Grid, Scanlines, Soft Cells or the\nSubpixels stripes of a GBA's screen.", mxl_shader, 0, FE_SHADER },
++	[FE_COLOR] = { "Color Correction", "The colors of a Game Boy Advance's screen.", mxl_disen, 0, FE_COLOR },
++	[FE_GHOST] = { "LCD Ghosting", "Each frame is blended with the one before,\nas on a GBA's LCD.", mxl_disen, 0, FE_GHOST },
++	[FE_LAYOUT] = { "Layout", "Integer Scaling: game 720x480, map 360x240.\n2.5x: game 600x400, map 480x320.\nL2 changes it while playing (if set to Layout).", mxl_layout, 0, FE_LAYOUT },
++	[FE_SWAP] = { "Screen Swap", "Puts the big screen below and the small\none above. L3 changes it while playing.", mxl_disen, 0, FE_SWAP },
++	[FE_TOGGLE] = { "Contextual Toggle", "Lets you turn the second screen's pages or\nswitch its view by hand, in the games that have\nsome. Set L2 to Toggle View to use it.", mxl_offon, 0, FE_TOGGLE },
++	[FE_AUTOROT] = { "Auto-Rotate Pages", "On: timed pages keep turning by themselves.\nOff: a page stays until you turn it.\nNeeds Contextual Toggle on.", mxl_offon, 0, FE_AUTOROT },
++	[FE_L2] = { "L2 Button", "Layout: L2 changes the layout.\nToggle View: L2 turns the second screen's page\nor view (needs Contextual Toggle on).", mxl_l2, 0, FE_L2 },
++	[FE_HINTS] = { "Button Hints", "Shows hints for L2, L3, R3 and POWER in the\nblack bands. Dim fades them to 20% after 30 seconds.", mxl_hints, 0, FE_HINTS },
++	[FE_DEBUG] = { "Debug HUD", "Show frames per second.", mxl_offon, 0, FE_DEBUG },
++	[FE_MAXFF] = { "Max FF Speed", "Fast forward will not exceed the\nselected speed.", mxl_ff, 0, FE_MAXFF },
++};
++static MxItem feView[FE_COUNT + 1]; /* what the list shows (the pinball games have one layout only) */
++static MxList feList;
++static void fe_open(MxList* l) {
++	feItems[FE_SHADER].value = cfg->shader;
++	feItems[FE_COLOR].value = cfg->colorCorrection ? 1 : 0;
++	feItems[FE_GHOST].value = cfg->ghosting ? 1 : 0;
++	feItems[FE_LAYOUT].value = ui_stack_alt() ? 1 : 0;
++	feItems[FE_SWAP].value = ui_stack_flip() ? 1 : 0;
++	feItems[FE_TOGGLE].value = cfg->toggle ? 1 : 0;
++	feItems[FE_AUTOROT].value = cfg->autoRotate ? 1 : 0;
++	feItems[FE_L2].value = mxL2View;
++	feItems[FE_HINTS].value = mxHints;
++	feItems[FE_DEBUG].value = cfg->showFps ? 1 : 0;
++	feItems[FE_MAXFF].value = mxFfIdx;
++	int n = 0;
++	for (int i = 0; i < FE_COUNT; ++i) {
++		if (i == FE_LAYOUT && ui_stack_is_equal()) continue;
++		if ((i == FE_TOGGLE || i == FE_AUTOROT || i == FE_L2) && !toggle_supported()) continue; /* (a game with nothing to turn) */
++		feView[n++] = feItems[i];
++	}
++	l->items = feView;
++	l->count = n;
++}
++static void fe_change(MxList* l, int i) {
++	MxItem* it = &feView[i];
++	feItems[it->id].value = it->value;
++	switch (it->id) {
++	case FE_SHADER: { int o = cfg->shader; cfg->shader = it->value; mx_display_apply(o, cfg->colorCorrection); break; }
++	case FE_COLOR: { bool o = cfg->colorCorrection; cfg->colorCorrection = it->value == 1; mx_display_apply(cfg->shader, o); break; }
++	case FE_GHOST: cfg->ghosting = it->value == 1; ghostHave = false; break;
++	case FE_LAYOUT: ui_stack_set_alt(it->value == 1); mxReloaded = true; break;
++	case FE_SWAP: ui_stack_set_flip(it->value == 1); mxReloaded = true; break;
++	case FE_TOGGLE: cfg->toggle = it->value == 1; break;
++	case FE_AUTOROT: cfg->autoRotate = it->value == 1; break;
++	case FE_L2: mxL2View = it->value; mx_hints_wake(); break;
++	case FE_HINTS: mxHints = it->value; mx_hints_apply(); break;
++	case FE_DEBUG: cfg->showFps = it->value == 1; break;
++	case FE_MAXFF: mxFfIdx = it->value; break;
++	}
++}
++static MxList feList = { MXL_FIXED, NULL, feView, FE_COUNT, fe_open, fe_change };
++
++enum { EM_SOLAR, EM_OPPOSING, EM_LP, EM_LPRANGE, EM_BIOS, EM_SKIP, EM_IDLE, EM_GBP, EM_COUNT };
++static MxItem emItems[EM_COUNT + 1] = {
++	[EM_SOLAR] = { "Solar Sensor Level", "Sets the ambient sunlight for games\nwith a solar sensor (Boktai).", mxl_solar },
++	[EM_OPPOSING] = { "Allow Opposing Directions", "Allows pressing Left and Right, or Up and\nDown, at the same time. May cause glitches.", mxl_noyes },
++	[EM_LP] = { "Audio Low Pass Filter", "Enables a low pass audio filter to\nsoften the sound.", mxl_dien },
++	[EM_LPRANGE] = { "Audio Low Pass Range", "Sets the cutoff of the low pass filter.\nHigher values soften more.", mxl_range },
++	[EM_BIOS] = { "Use BIOS File If Found", "Uses gba_bios.bin from the Bios/GBA folder.\nTakes effect when the game is next started.", mxl_offon },
++	[EM_SKIP] = { "Skip BIOS Intro", "Skips the BIOS startup animation.\nTakes effect when the game is next started.", mxl_offon },
++	[EM_IDLE] = { "Idle Loop Removal", "Reduces CPU use by skipping a game's\nidle loops. Detect is less safe.", mxl_idle },
++	[EM_GBP] = { "Game Boy Player Features", "Enables the Game Boy Player features some\ngames have. Takes effect when next started.", mxl_offon },
++};
++static void em_open(MxList* l) {
++	emItems[EM_SOLAR].value = emuOpts.solar;
++	emItems[EM_OPPOSING].value = emuOpts.opposing ? 1 : 0;
++	emItems[EM_LP].value = emuOpts.lowpass ? 1 : 0;
++	emItems[EM_LPRANGE].value = emuOpts.lpRange / 5 - 1;
++	emItems[EM_BIOS].value = emuOpts.useBios ? 1 : 0;
++	emItems[EM_SKIP].value = emuOpts.skipBios ? 1 : 0;
++	emItems[EM_IDLE].value = emuOpts.idle;
++	emItems[EM_GBP].value = emuOpts.gbp ? 1 : 0;
++}
++static void em_change(MxList* l, int i) {
++	emuOpts.solar = emItems[EM_SOLAR].value;
++	if (sunHere) sun_set(emuOpts.solar);
++	emuOpts.opposing = emItems[EM_OPPOSING].value == 1;
++	emuOpts.lowpass = emItems[EM_LP].value == 1;
++	emuOpts.lpRange = (emItems[EM_LPRANGE].value + 1) * 5;
++	emuOpts.useBios = emItems[EM_BIOS].value == 1;
++	emuOpts.skipBios = emItems[EM_SKIP].value == 1;
++	emuOpts.idle = emItems[EM_IDLE].value;
++	emuOpts.gbp = emItems[EM_GBP].value == 1;
++	emu_apply_options(&emu);
++}
++static MxList emList = { MXL_FIXED, NULL, emItems, EM_COUNT, em_open, em_change };
++
++static MxItem ctlItems[11] = {
++	{ "Up", NULL, mx_button_labels }, { "Down", NULL, mx_button_labels }, { "Left", NULL, mx_button_labels },
++	{ "Right", NULL, mx_button_labels }, { "A Button", NULL, mx_button_labels }, { "B Button", NULL, mx_button_labels },
++	{ "Start", NULL, mx_button_labels }, { "Select", NULL, mx_button_labels }, { "L1 Button", NULL, mx_button_labels },
++	{ "R1 Button", NULL, mx_button_labels },
++};
++static void ctl_open(MxList* l) {
++	for (int i = 0; i < 10; ++i) ctlItems[i].value = mxCtl[i];
++}
++static void ctl_change(MxList* l, int i) { mxCtl[i] = ctlItems[i].value; }
++static MxList ctlList = { MXL_INPUT, "Press A to set and X to clear.\nSupports single button and MENU+button.", ctlItems, 10, ctl_open, ctl_change };
++
++static MxItem scItems[SC_COUNT + 1] = {
++	[SC_SAVE] = { "Save State", NULL, mx_button_labels },
++	[SC_LOAD] = { "Load State", NULL, mx_button_labels },
++	[SC_RESET] = { "Reset Game", NULL, mx_button_labels },
++	[SC_SAVEQUIT] = { "Save & Quit", NULL, mx_button_labels },
++	[SC_EFFECT] = { "Cycle Effect", NULL, mx_button_labels },
++	[SC_TOGGLE_FF] = { "Toggle FF", NULL, mx_button_labels },
++	[SC_HOLD_FF] = { "Hold FF", NULL, mx_button_labels },
++	[SC_GUIDE] = { "Show Guide", NULL, mx_button_labels },
++};
++static void sc_open(MxList* l) {
++	for (int i = 0; i < SC_COUNT; ++i) scItems[i].value = mxSc[i];
++}
++static void sc_change(MxList* l, int i) { mxSc[i] = scItems[i].value; }
++static MxList scList = { MXL_INPUT, "Press A to set and X to clear.\nSupports single button and MENU+button.", scItems, SC_COUNT, sc_open, sc_change };
++
++/* the settings "Save Changes" keeps: for the console (every GBA game) or for this game, as minarch */
++typedef struct {
++	bool alt, flip, fps, color, ghost;
++	int shader, hints, ff;
++	EmuOpts emu;
++	bool toggle, autoRot;
++	int l2;
++	int ctl[10], sc[SC_COUNT];
++} MxSettings;
++static MxSettings mxDef;
++static int mxCfgLoaded; /* 0 defaults, 1 console, 2 game */
++
++static void mx_defaults_capture(void) {
++	mxDef = (MxSettings) { false, false, cfg->showFps, cfg->colorCorrection, cfg->ghosting, cfg->shader, 2, 3, emuOpts };
++	mxDef.toggle = cfg->toggle, mxDef.autoRot = cfg->autoRotate, mxDef.l2 = 0;
++	for (int i = 0; i < 10; ++i) mxDef.ctl[i] = mxCtlDef[i];
++	for (int i = 0; i < SC_COUNT; ++i) mxDef.sc[i] = 0;
++}
++static void mx_defaults_apply(void) {
++	ui_stack_set_alt(mxDef.alt);
++	ui_stack_set_flip(mxDef.flip);
++	{
++		int oldShader = cfg->shader;
++		bool oldColor = cfg->colorCorrection;
++		cfg->shader = mxDef.shader;
++		cfg->colorCorrection = mxDef.color;
++		cfg->ghosting = mxDef.ghost;
++		mx_display_apply(oldShader, oldColor);
++	}
++	cfg->showFps = mxDef.fps;
++	mxHints = mxDef.hints;
++	mx_hints_apply();
++	mxFfIdx = mxDef.ff;
++	emuOpts = mxDef.emu;
++	cfg->toggle = mxDef.toggle, cfg->autoRotate = mxDef.autoRot, mxL2View = mxDef.l2;
++	for (int i = 0; i < 10; ++i) mxCtl[i] = mxDef.ctl[i];
++	for (int i = 0; i < SC_COUNT; ++i) mxSc[i] = mxDef.sc[i];
++	mxReloaded = true;
++}
++
++static void mx_cfg_path(char* p, size_t n, bool game) {
++	if (game) snprintf(p, n, "%s/%s.MaxUI.cfg", cfg->stateDir, gp.base);
++	else snprintf(p, n, "%s/MaxUI.cfg", cfg->stateDir);
++}
++static bool mx_cfg_write(const char* p) {
++	FILE* f = fopen(p, "w");
++	if (!f) return false;
++	fprintf(f, "layout2 = %d\nflip = %d\nhints = %d\neffect = %d\ncolor = %d\nghost = %d\ndebug = %d\nmaxff = %d\nsolar = %d\nopposing = %d\nlowpass = %d\nlprange = %d\nusebios = %d\nskipbios = %d\nidle = %d\ngbp = %d\n",
++	        ui_stack_alt() ? 1 : 0, ui_stack_flip() ? 1 : 0, mxHints, cfg->shader, cfg->colorCorrection ? 1 : 0, cfg->ghosting ? 1 : 0, cfg->showFps ? 1 : 0, mxFfIdx, emuOpts.solar, emuOpts.opposing ? 1 : 0,
++	        emuOpts.lowpass ? 1 : 0, emuOpts.lpRange, emuOpts.useBios ? 1 : 0, emuOpts.skipBios ? 1 : 0, emuOpts.idle, emuOpts.gbp ? 1 : 0);
++	fprintf(f, "toggle = %d\nautorot = %d\nl2view = %d\n", cfg->toggle ? 1 : 0, cfg->autoRotate ? 1 : 0, mxL2View);
++	for (int i = 0; i < 10; ++i) fprintf(f, "ctl%d = %d\n", i, mxCtl[i]);
++	for (int i = 0; i < SC_COUNT; ++i) fprintf(f, "sc%d = %d\n", i, mxSc[i]);
++	fclose(f);
++	return true;
++}
++static bool mx_cfg_read(const char* p) {
++	char line[200];
++	FILE* f = fopen(p, "r");
++	if (!f) return false;
++	while (fgets(line, sizeof(line), f)) {
++		char k[40];
++		int v;
++		if (sscanf(line, "%39s = %d", k, &v) != 2) continue;
++		if (!strcmp(k, "layout2")) ui_stack_set_alt(v == 1);
++		else if (!strcmp(k, "flip")) ui_stack_set_flip(v == 1);
++		else if (!strcmp(k, "hints") && v >= 0 && v <= 2) mxHints = v;
++		else if (!strcmp(k, "effect") && v >= 0 && v < SH_COUNT) cfg->shader = v; /* (older files: 0 none, 1 grid) */
++		else if (!strcmp(k, "color")) cfg->colorCorrection = v == 1;
++		else if (!strcmp(k, "ghost")) cfg->ghosting = v == 1;
++		else if (!strcmp(k, "debug")) cfg->showFps = v == 1;
++		else if (!strcmp(k, "maxff") && v >= 0 && v <= 7) mxFfIdx = v;
++		else if (!strcmp(k, "solar") && v >= 0 && v <= 10) emuOpts.solar = v;
++		else if (!strcmp(k, "opposing")) emuOpts.opposing = v == 1;
++		else if (!strcmp(k, "lowpass")) emuOpts.lowpass = v == 1;
++		else if (!strcmp(k, "lprange") && v >= 5 && v <= 95) emuOpts.lpRange = v / 5 * 5;
++		else if (!strcmp(k, "usebios")) emuOpts.useBios = v == 1;
++		else if (!strcmp(k, "skipbios")) emuOpts.skipBios = v == 1;
++		else if (!strcmp(k, "idle") && v >= 0 && v <= 2) emuOpts.idle = v;
++		else if (!strcmp(k, "gbp")) emuOpts.gbp = v == 1;
++		else if (!strcmp(k, "toggle")) cfg->toggle = v == 1;
++		else if (!strcmp(k, "autorot")) cfg->autoRotate = v == 1;
++		else if (!strcmp(k, "l2view") && v >= 0 && v <= 1) mxL2View = v;
++		else if (!strncmp(k, "ctl", 3) && atoi(k + 3) >= 0 && atoi(k + 3) < 10 && v >= 0 && v <= 32) mxCtl[atoi(k + 3)] = v;
++		else if (!strncmp(k, "sc", 2) && atoi(k + 2) >= 0 && atoi(k + 2) < SC_COUNT && v >= 0 && v <= 32) mxSc[atoi(k + 2)] = v;
++	}
++	fclose(f);
++	mx_hints_apply();
++	mx_display_apply(cfg->shader, cfg->colorCorrection); /* (live: the pictures follow the file's colours and shader) */
++	return true;
++}
++/* the game's settings if it has some, else the console's, else the defaults */
++static void mx_cfg_load(void) {
++	char p[1100];
++	mx_defaults_capture();
++	mx_defaults_apply();
++	mxCfgLoaded = 0;
++	mx_cfg_path(p, sizeof(p), true);
++	if (mx_cfg_read(p)) { mxCfgLoaded = 2; return; }
++	mx_cfg_path(p, sizeof(p), false);
++	if (mx_cfg_read(p)) mxCfgLoaded = 1;
++}
++
++static MxItem svItems[4] = { { "Save for console" }, { "Save for game" }, { "Restore defaults" } };
++static void sv_open(MxList* l) {
++	l->desc = mxCfgLoaded == 2 ? "Using game config." : mxCfgLoaded == 1 ? "Using console config." : "Using defaults.";
++}
++static int sv_confirm(MxList* l, int i) {
++	char p[1100];
++	const char* msg;
++	if (i == 0 || i == 1) {
++		mx_cfg_path(p, sizeof(p), i == 1);
++		if (!mx_cfg_write(p)) msg = "Couldn't save the changes.";
++		else {
++			mxCfgLoaded = i == 1 ? 2 : 1;
++			msg = i == 1 ? "Saved for game." : "Saved for console.";
++		}
++	} else {
++		if (mxCfgLoaded == 2) mx_cfg_path(p, sizeof(p), true), unlink(p);
++		else if (mxCfgLoaded == 1) mx_cfg_path(p, sizeof(p), false), unlink(p);
++		mxCfgLoaded = 0;
++		mx_defaults_apply();
++		if (mx_cfg_read((mx_cfg_path(p, sizeof(p), false), p))) mxCfgLoaded = 1; /* (the console's, if there are some) */
++		emu_apply_options(&emu);
++		msg = mxCfgLoaded ? "Restored console defaults." : "Restored defaults.";
++	}
++	sv_open(l);
++	mx_message(msg);
++	return MX_POP;
++}
++static MxList svList = { MXL_LIST, NULL, svItems, 3, sv_open, NULL, sv_confirm };
++
++static int mx_reset_game(MxList* l, int i) {
++	emu_reset(&emu);
++	aheadReady = false;
++	bug_reset();
++	mxra_reset();
++	mapShownIdx = -1; /* back to the logo until the next map */
++	ui_osd("Game reset");
++	return MX_CLOSE;
++}
++/* the Guide reader's input: the buttons held, the ones just pressed (K_* bits) */
++static uint32_t mx_guide_poll(uint32_t* heldOut) {
++	static const struct { int dev; uint32_t k; } map[] = {
++		{ B_UP, MXK_UP }, { B_DOWN, MXK_DOWN }, { B_LEFT, MXK_LEFT }, { B_RIGHT, MXK_RIGHT }, { B_A, MXK_A }, { B_B, MXK_B },
++		{ B_X, MXK_X }, { B_Y, MXK_Y }, { B_START, MXK_START }, { B_SELECT, MXK_SELECT }, { B_L, MXK_L1 }, { B_R, MXK_R1 },
++		{ B_L2, MXK_L2 }, { B_R2, MXK_R2 }, { B_L3, MXK_L3 }, { B_R3, MXK_R3 },
++	};
++	if (!ui_events()) uiQuit = 1; /* (the buttons are read from SDL's state: it only updates when events are pumped) */
++	ui_tick();
++	ui_read_buttons();
++	uint32_t k = 0, h = 0;
++	for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
++		if (btnNow[map[i].dev]) h |= map[i].k;
++		if (btn_pressed(map[i].dev)) k |= map[i].k;
++	}
++	*heldOut = h;
++	return k;
++}
++/* returns what mx_guide does: 0 done, 1 a message, 2 power off asked */
++static int mx_guide_open(void) {
++	int rc = mx_guide(ui_ren(0), gp.base, mx_guide_poll);
++	ui_read_buttons();
++	suppress_held();
++	return rc;
++}
++static int mx_guide_item(MxList* l, int i) {
++	mx_guide_open();
++	return MX_NONE;
++}
++
++/* Cheats: the game's cheats as a list of Disabled / Enabled, as minarch's */
++static const char* const mxl_cheat[] = { "Disabled", "Enabled", NULL };
++static MxItem* chItems;
++static int* chMap;
++static char (*chLab)[200];
++static char (*chDesc)[420]; /* the footer: the cheat's full name (the row's is cut to fit) */
++static void ch_label(int n) {
++	snprintf(chLab[n], 200, "%s%s", chItems[n].value == 1 ? "\xE2\x80\xA2 " : "", cheats.items[chMap[n]].desc);
++}
++static void ch_open(MxList* l) {
++	free(chItems);
++	free(chMap);
++	free(chLab);
++	free(chDesc);
++	chItems = calloc((size_t) cheats.n + 1, sizeof(MxItem));
++	chMap = calloc((size_t) cheats.n + 1, sizeof(int));
++	chLab = calloc((size_t) cheats.n + 1, 200);
++	chDesc = calloc((size_t) cheats.n + 1, 420);
++	int n = 0;
++	for (int pass = 0; pass < 2; ++pass) /* the active ones first, as minarch */
++		for (int i = 0; i < cheats.n; ++i) {
++			if ((cheats.items[i].on ? 0 : 1) != pass) continue;
++			MxItem* it = &chItems[n];
++			if (cheats.nFiles > 1) snprintf(chDesc[n], 420, "[%s] %s", cheats.files[cheats.items[i].file].label, cheats.items[i].desc);
++			else snprintf(chDesc[n], 420, "%s", cheats.items[i].desc);
++			it->desc = chDesc[n];
++			it->values = mxl_cheat;
++			it->value = cheats.items[i].on ? 1 : 0;
++			chMap[n] = i;
++			ch_label(n);
++			it->name = chLab[n];
++			n++;
++		}
++	l->items = chItems;
++	l->count = n;
++}
++static void ch_change(MxList* l, int i) {
++	cheats.items[chMap[i]].on = chItems[i].value == 1;
++	ch_label(i);
++	cheats_apply(&cheats, &emu);
++	cheats_save(&cheats);
++}
++static MxList chList = { MXL_FIXED, NULL, NULL, 0, ch_open, ch_change };
++
++enum { OP_FRONTEND, OP_EMULATOR, OP_CONTROLS, OP_SHORTCUTS, OP_SAVE, OP_CHEATS, OP_ACH, OP_GUIDE, OP_RESET, OP_COUNT };
++static MxItem opItems[OP_COUNT + 1] = {
++	[OP_FRONTEND] = { "Frontend", "GBA DS " GBADS_VERSION, NULL, 0, 0, &feList },
++	[OP_EMULATOR] = { "Emulator", NULL, NULL, 0, 0, &emList },
++	[OP_CONTROLS] = { "Controls", NULL, NULL, 0, 0, &ctlList },
++	[OP_SHORTCUTS] = { "Shortcuts", NULL, NULL, 0, 0, &scList },
++	[OP_SAVE] = { "Save Changes", NULL, NULL, 0, 0, &svList },
++	[OP_CHEATS] = { "Cheats", NULL, NULL, 0, 0, &chList },
++	[OP_ACH] = { "Achievements", NULL, NULL, 0, 0, NULL, mx_ach_item },
++	[OP_GUIDE] = { "Guide", "Text guides from Guides/", NULL, 0, 0, NULL, mx_guide_item },
++	[OP_RESET] = { "Reset Game", NULL, NULL, 0, 0, NULL, mx_reset_game },
++};
++static MxItem opView[OP_COUNT + 1];
++static void op_open(MxList* l) {
++	int n = 0;
++	for (int i = 0; i < OP_COUNT; ++i) {
++		if (i == OP_ACH && !getenv("GBADS_RA_FAKE") && !(mxraInit && RA_isActive())) continue; /* (RetroAchievements off) */
++		if (i == OP_CHEATS && !cheats.n) continue; /* (no cheats found for this game) */
++		opView[n++] = opItems[i];
++	}
++	l->items = opView;
++	l->count = n;
++}
++static MxList opList = { MXL_LIST, NULL, opView, OP_COUNT, op_open };
++
++/* a game's name as MaxUI shows it: without (region) or [tags] */
++static void mx_clean_name(char* s, size_t n) {
++	char out[256];
++	int o = 0, dp = 0, db = 0;
++	for (const char* q = s; *q && o < (int) sizeof(out) - 1; ++q) {
++		if (*q == '(') { dp++; continue; }
++		if (*q == ')') { if (dp) dp--; continue; }
++		if (*q == '[') { db++; continue; }
++		if (*q == ']') { if (db) db--; continue; }
++		if (!dp && !db) out[o++] = *q;
++	}
++	out[o] = 0;
++	while (o > 0 && out[o - 1] == ' ') out[--o] = 0;
++	const char* st = out;
++	while (*st == ' ') st++;
++	if (*st) snprintf(s, n, "%s", st);
++}
++
++static void mx_host_init(void) {
++	static char nm[256];
++	snprintf(nm, sizeof(nm), "%s", gp.base);
++	mx_clean_name(nm, sizeof(nm));
++	mxHost = (MxHost) { nm, 8, mx_slot_exists, mx_slot_bmp, &opList };
++	if (stateSlot >= 1 && stateSlot <= 8) mx_set_slot(stateSlot);
++}
++
++/* a shortcut pressed (rising edge) / held, between frames */
++static void mx_shortcuts(bool* ffHold, enum GameExit* exitTo, bool* done) {
++	static bool prev[SC_COUNT];
++	*ffHold = false;
++	for (int i = 0; i < SC_COUNT; ++i) {
++		bool h = mx_label_held(mxSc[i]);
++		bool press = h && !prev[i];
++		prev[i] = h;
++		if (i == SC_HOLD_FF) *ffHold = h;
++		if (!press) continue;
++		switch (i) {
++		case SC_SAVE: {
++			int sl = mx_slot();
++			if (state_save(gp.slot[sl])) {
++				char b[1400];
++				mx_snap_clean();
++				snprintf(b, sizeof(b), "%s.bmp", gp.slot[sl]);
++				mx_snapshot_save(b);
++				ui_osd("State saved");
++			} else ui_osd("Save failed");
++			break;
++		}
++		case SC_LOAD: {
++			int sl = mx_slot();
++			if (mx_slot_exists(sl) && state_load(gp.slot[sl])) ui_osd("State loaded"), mxReloaded = true;
++			else ui_osd("No state in this slot");
++			break;
++		}
++		case SC_RESET: mx_reset_game(NULL, 0); break;
++		case SC_SAVEQUIT: *exitTo = GAME_QUIT_APP, *done = true; break;
++		case SC_EFFECT: {
++			int o = cfg->shader;
++			cfg->shader = (cfg->shader + 1) % SH_COUNT;
++			mx_display_apply(o, cfg->colorCorrection);
++			ui_osd("Shader: %s", mxl_shader[cfg->shader]);
++			break;
++		}
++		case SC_TOGGLE_FF: mxFfToggle = !mxFfToggle; break;
++		case SC_GUIDE:
++			if (mx_guide_open() == 1) mx_message_clear(), ui_osd("No guide found");
++			mxReloaded = true;
++			break;
++		}
++	}
+ }
+ 
+ /* ---- settings in layers (docs/MENUS.md): states/prefs.cfg for all games,
+@@ -8685,6 +9320,10 @@ static bool activate(int item, enum GameExit* exitTo) {
+  * <screenshot_dir>/<game>-YYYYMMDD-HHMMSS.png, screens stacked top to bottom. */
+ static void take_screenshot(void) {
+ 	char dir[600], path[1400];
++	if (mxOn()) {
++		mx_screenshot(ui_ren(0), cfg->screenshotDir); /* (the flash and the sound are its notice) */
++		return;
++	}
+ 	snprintf(dir, sizeof(dir), "%s", cfg->screenshotDir);
+ 	mkdirs(dir);
+ 	struct stat st;
+@@ -8745,6 +9384,8 @@ static void ss_setup(const char* rom, const char* code) {
+ 		ww_setup(lp, rom);
+ 		snapProf = logoOnly && lp->snap.showMin ? lp : NULL;
+ 		tallProf = logoOnly && lp->tall.on[0].addr && cfg->tallLive ? lp : NULL;
++		/* MaxUI's stack layout: the pinball games (a table over two screens) get two screens of one size */
++		ui_stack_equal(tallProf != NULL || getenv("GBADS_EQUAL"));
+ 		if (tallProf && nScreens > 1) twin_open(rom, tallProf);
+ 		else twin_close();
+ 		/* the HUD moves only when there's another screen to put it on */
+@@ -8874,6 +9515,21 @@ static void ss_switch(const char* rom, const char* code) {
+ static void patches_setup(const char* rom) {
+ 	uint8_t h[EMU_HEADER_MAX];
+ 	char code[5] = "????";
++	if (mxOn()) {
++		/* MaxUI keeps these fixed (they are not in its menu) */
++		snprintf(cfg->scale, sizeof(cfg->scale), "fit");
++		snprintf(cfg->mapScale, sizeof(cfg->mapScale), "fit");
++		cfg->matchDisplay = true;
++		cfg->autoSave = cfg->autoLoad = true;
++		/* (frame_buffer: as gba-ds.cfg says, off by default: the next frame is emulated while this one is drawn) */
++		cfg->barHint = cfg->barPinned = false;
++		cfg->overlays = 0;
++		cfg->rewind = false;
++		const char* bios = getenv("GBADS_BIOS");
++		if (bios) snprintf(emuOpts.biosPath, sizeof(emuOpts.biosPath), "%s", bios);
++		mxDispLive = false;
++		mx_cfg_load();
++	}
+ 	if (emu_rom_header(rom, h, sizeof(h))) emu_rom_code(h, sizeof(h), code);
+ 	patch_folder(cfg, rom, code, patchDir, sizeof(patchDir), true);
+ 	patch_choice_load(gp.patches, &patchChoice);
+@@ -8898,6 +9554,15 @@ static void patches_setup(const char* rom) {
+ 	fprintf(stderr, "patches: %s, %d to apply%s\n", patchDir, n, on);
+ }
+ 
++/* MaxUI: leaving the game (Quit, Save & Quit) covers the picture with the grid first: the exit waits until it is done */
++static void mx_quit_fade(bool* done, bool* fading, bool* faded) {
++	if (!mxOn()) return;
++	if (*fading) {
++		if (mx_tr_finished()) *fading = false, *faded = true, *done = true;
++		else *done = false;
++	} else if (*done && !*faded && mx_tr_begin(0)) *fading = true, *done = false;
++}
++
+ /* The logo loaded again, and every picture it's in made again (extracted at
+  * last, or a scraped / own logo's pixelate switched: GEN-11). */
+ static void logo_refresh(void) {
+@@ -9146,26 +9811,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ #ifdef __wasi__
+ 	webPlaying = true;
+ #endif
+-	if (emu.patch != PATCH_NONE) {
+-		ra_game_patched(); /* (RetroAchievements doesn't allow patched games) */
+-	} else {
+-		/* (a game that starts from a saved state or with an input script, resuming included, starts casual) */
+-		bool fromState = cfg->loadState[0] || cfg->inputScript[0] /* (a script plays recorded input: a testing option, never hardcore) */ || (patchHandoff[0] && file_exists(patchHandoff)) || (cfg->autoLoad && !patchReload && file_exists(gp.autoState) && gb_resume_matches());
+-		ra_start_mode(cfg->raHardcore, fromState);
+-		ra_game_start(&emu, rom);
+-		if (ra_loading()) {
+-			/* The server's answers for a game with a big set are parsed on this thread
+-			 * (a second or two of CPU on the device): behind a screen, not a second into play. */
+-			ui_notice("Loading achievements...", tr("A few seconds"));
+-			Uint32 t0 = SDL_GetTicks();
+-			while (ra_loading() && SDL_GetTicks() - t0 < 12000) {
+-				ui_events();
+-				ra_idle();
+-				SDL_Delay(20);
+-			}
+-			fprintf(stderr, "ra: waited %u ms for the achievements before starting\n", (unsigned) (SDL_GetTicks() - t0));
+-		}
+-	}
++	if (emu.patch == PATCH_NONE) mxra_start(&emu, rom); /* (RetroAchievements doesn't allow patched games) */
+ 	cheats_load(&cheats, cfg, rom, emu.gameCode, gp.cheats);
+ 	if (cheats_on(&cheats)) cheats_sync();
+ 	cheatsOpen = false;
+@@ -9217,6 +9863,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	page_add(PG_GAME, M_EXIT);
+ 	ui_color_correction(correction_mode()); /* (Display > Color Correction, for this session's pictures) */
+ 	ui_shader(shader_now());
++	mxDispLive = true;
+ #define ROW(pg, key) rowKeys[pg][rowN[pg]++] = key
+ 	if (emu_is_gb(&emu)) ROW(PG_DISPLAY, "gb_size"), ROW(PG_DISPLAY, "gb_scale"), ROW(PG_DISPLAY, "gb_palette"), ROW(PG_DISPLAY, "gb_dual"), ROW(PG_DISPLAY, "gb_border"), ROW(PG_DISPLAY, "gb_correction"), ROW(PG_DISPLAY, "gb_ghosting"), ROW(PG_DISPLAY, "gb_shader"); /* (GB-2) */
+ 	ROW(PG_DISPLAY, "scale");
+@@ -9267,6 +9914,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ #undef ROW
+ 	set_page(0);
+ 	slot_pick_newest();
++	if (mxOn()) mx_host_init();
+ 
+ 	bool autoLoadNow = cfg->autoLoad;
+ #ifdef __ANDROID__
+@@ -9275,6 +9923,32 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	if (cfg->loadState[0]) {
+ 		if (!state_load(cfg->loadState)) fprintf(stderr, "could not load %s\n", cfg->loadState);
+ 		cfg->loadState[0] = 0;
++	} else if (mxOn()) {
++		/* MaxUI's Resume / Game Switcher contract (as the Pico-8 pak): /tmp/gbads_fresh = start new;
++		 * /tmp/resume_explicit + /tmp/resume_slot.txt = that slot; else the auto state */
++		const char* load = NULL;
++		int rs = 0;
++		FILE* rf = fopen("/tmp/resume_slot.txt", "r");
++		if (rf) {
++			if (fscanf(rf, "%d", &rs) != 1) rs = 0;
++			fclose(rf);
++		}
++		bool fresh = file_exists("/tmp/gbads_fresh");
++		bool expl = file_exists("/tmp/resume_explicit");
++		unlink("/tmp/gbads_fresh");
++		unlink("/tmp/resume_explicit");
++		unlink("/tmp/resume_slot.txt");
++		if (!fresh) {
++			if (expl && rs >= 1 && rs <= 8 && file_exists(gp.slot[rs])) load = gp.slot[rs];
++			else if (file_exists(gp.autoState)) load = gp.autoState;
++		}
++		/* one grouped notice, as minarch: "State loaded • Cheats applied" / "Cheats file found" */
++		bool loaded = load && state_load(load);
++		char note[96] = "";
++		if (loaded) snprintf(note, sizeof(note), "State loaded");
++		if (cheats.n > 0)
++			snprintf(note + strlen(note), sizeof(note) - strlen(note), "%s%s", loaded ? " \xE2\x80\xA2 " : "", cheats_on(&cheats) ? "Cheats applied" : "Cheats file found");
++		if (note[0]) ui_osd(note);
+ 	} else if (patchHandoff[0] && file_exists(patchHandoff)) {
+ 		/* GEN-9: patches switched without upsetting the saves: on from that very moment */
+ 		stateNoCheck = true; /* (saved with the ROM before the change, on purpose) */
+@@ -9315,6 +9989,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	health_init(&hl, cfg->audioLatency, want.freq);
+ 	/* testing only: GBADS_TEST_STARVE=1 throws away the sound of 20 frames in every 100 (after frame 200) */
+ 	const bool testStarve = getenv("GBADS_TEST_STARVE") && atoi(getenv("GBADS_TEST_STARVE"));
++	bool audioPrefill = true; /* (MaxUI: the queue gets its first fill as silence) */
+ 
+ 	static int16_t samples[4096 * 2];
+ 	uint32_t lastRoomKey = 0;
+@@ -9326,7 +10001,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	bool forceMap = true, wasDark = false;
+ 	long refreshAt = -1;
+ 	hotkeys_setup();
+-	const int modBtn = hkMod;
++	const int modBtn = mxOn() ? B_HOME : hkMod; /* (MaxUI has its own buttons: no hotkey modifier) */
+ 	/* SELECT or START as the hotkey: a GBA button, held back from the game
+ 	 * while it's down and handed over if it comes up with nothing pressed */
+ 	const bool modIsGame = modBtn == B_SELECT || modBtn == B_START;
+@@ -9340,6 +10015,8 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	enum GameExit exitTo = GAME_QUIT_APP;
+ 	bool done = false;
+ 	bool wasMenu = false;
++	bool powerOffSaved = false;
++	bool sleepFade = false, quitFade = false, quitFaded = false; /* MaxUI transitions: sleep / quit wait for the cover animation */
+ 
+ 	pacedFallback = false; /* (a new game: matched again, if it's on) */
+ 	pacing_update();
+@@ -9356,6 +10033,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 	android_set_pinning(cfg->pinCores);
+ 	android_pin_game_thread();
+ #endif
++	if (mxOn()) mx_tr_begin(1); /* the game appears from black (a grid of squares) */
+ 	while (!done) {
+ 		{
+ 			/* the last iteration, if it was a stall (issue #50) */
+@@ -9418,6 +10096,43 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 		}
+ 		ui_tick();
+ 		ui_read_buttons();
++		if (mxOn()) {
++			/* POWER (in the game and in the menu): a press puts the console to sleep (it powers off after two minutes
++			 * on battery); held, it makes the quicksave and powers off, as minarch and the overlays do */
++			int pw = mx_power_poll();
++			if (!pw) pw = mx_power_pending(); /* (asked for inside the Guide) */
++			if (pw == 1 && !sleepFade && mx_tr_begin(0)) sleepFade = true, pw = 0; /* the picture goes black first, then it sleeps */
++			else if (sleepFade) {
++				if (mx_tr_finished()) sleepFade = false, pw = 1;
++				else pw = 0;
++			}
++			if (pw == 1) {
++				if (audio) SDL_PauseAudioDevice(audio, 1);
++				if (mx_sleep(ui_ren(0)) == 0) {
++					mx_tr_begin(1); /* and the picture comes back from black */
++					if (audio && !menuOpen) SDL_ClearQueuedAudio(audio), SDL_PauseAudioDevice(audio, 0);
++					ui_read_buttons();
++					suppress_held();
++					next = SDL_GetPerformanceCounter() / freq;
++					fpsT0 = next;
++					fpsFrames = 0;
++					forceMap = true;
++					mx_hints_wake();
++				} else pw = 3; /* two minutes asleep: power off, quietly */
++			}
++			if (pw == 2 || pw == 3) {
++				if (audio) SDL_PauseAudioDevice(audio, 1), SDL_ClearQueuedAudio(audio);
++				auto_save();
++				powerOffSaved = true;
++				if (pw == 2) {
++					mx_poweroff_screen(ui_ren(0), "Quicksave created,\npowering off");
++					SDL_Delay(1500);
++				}
++				mx_poweroff_prepare();
++				exitTo = GAME_QUIT_APP;
++				break;
++			}
++		}
+ 		{
+ 			const char* ld = ui_script_load();
+ 			if (ld && !state_load(ld)) fprintf(stderr, "could not load %s\n", ld);
+@@ -9814,7 +10529,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 		bool ffHeld = canFF && hkHold[HOLD_FF] >= 0 && btnNow[hkHold[HOLD_FF]] && !(mod && hk_is_action(hkHold[HOLD_FF]));
+ 		bool ffMod = mod && !menuOpen && (rewindHeld || ffHeld);
+ 		if (ffMod) comboUsed = ffModUsed = true;
+-		if (mod && !menuOpen && !ffMod) {
++		if (mod && !menuOpen && !ffMod && !mxOn()) {
+ 			for (int i = 0; i < HK_COUNT; ++i) {
+ 				if (hkBtn[i] < 0 || !btn_pressed(hkBtn[i])) continue;
+ 				if (i == HK_TOGGLE && !cfg->toggle && !ww.dial) continue; /* (off: HOME + its button is as it always was) */
+@@ -9861,7 +10576,17 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 				}
+ 			}
+ 		}
+-		if (btn_released(B_HOME) && !(modBtn == B_HOME && comboUsed)) {
++		if (mxOn()) {
++			/* R3 (on release) opens the menu; R1+R2 takes a screenshot (when MaxUI has them on) */
++			if (btn_released(B_R3) && !mx_take_r3_used()) {
++				if (menuOpen) menuOpen = false;
++				else open_menu();
++			}
++			if (((btn_pressed(B_R) && btnNow[B_R2]) || (btn_pressed(B_R2) && btnNow[B_R])) && mx_shots_on()) shotPending = true;
++			if (btn_pressed(B_L2) || btn_pressed(B_L3) || btn_pressed(B_R3)) mx_hints_wake();
++			if (!menuOpen && (btn_pressed(B_L3) || btn_pressed(B_R3))) mx_click(); /* the buttons that call the menu sound in the game too */
++		}
++		if (btn_released(B_HOME) && !(modBtn == B_HOME && comboUsed) && !mxOn()) {
+ 			if (menuOpen) menuOpen = false;
+ 			else open_menu();
+ 		}
+@@ -9987,6 +10712,48 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			if (btn_pressed(B_A)) toggle_cheat(cheatSel);
+ 			if (btn_pressed(B_B)) cheatsOpen = false;
+ 			if (btn_pressed(B_START)) cheatsOpen = false, menuOpen = false;
++		} else if (menuOpen && mxOn()) {
++			if (!comboOpened) {
++				static int rep[4];
++				const int dirs4[4] = { B_UP, B_DOWN, B_LEFT, B_RIGHT };
++				bool rp[4];
++				for (int k = 0; k < 4; ++k) {
++					rep[k] = btnNow[dirs4[k]] ? rep[k] + 1 : 0;
++					rp[k] = rep[k] == 1 || (rep[k] > 20 && rep[k] % 4 == 0);
++				}
++				int press = 0;
++				for (int k = 0; k < MX_LOCAL_BUTTONS; ++k) {
++					if (mxLblDev[k] != B_L3 && mxLblDev[k] != B_R3 && mxLblDev[k] != B_L2 && btn_pressed(mxLblDev[k])) press = k + 1; /* (L2 changes the layout, L3 swaps the screens, R3 opens the menu) */
++				}
++				bool chord = (btn_pressed(B_L2) && btnNow[B_R2]) || (btn_pressed(B_R2) && btnNow[B_L2]);
++				bool shotChord = (btn_pressed(B_R) && btnNow[B_R2]) || (btn_pressed(B_R2) && btnNow[B_R]);
++				if (!shotChord && (btn_pressed(B_Y) || btn_pressed(B_L2) || btn_pressed(B_R2) || btn_pressed(B_L3) || btn_pressed(B_R3))) mx_click(); /* every button sounds (the rest are counted by mx_step) */
++				MxIn in = { rp[0], rp[1], rp[2], rp[3], btn_pressed(B_A), btn_pressed(B_B), btn_pressed(B_X), btn_pressed(B_START),
++					        btn_pressed(B_L), btn_pressed(B_R) && !shotChord, press, btnNow[B_HOME], btn_pressed(B_SELECT), chord };
++				int act = mx_step(&in);
++				int sl = mx_slot();
++				if (act == MX_SAVE) {
++					/* (stays in the menu: only the slot's picture is renewed) */
++					if (state_save(gp.slot[sl])) {
++						char b[1400];
++						snprintf(b, sizeof(b), "%s.bmp", gp.slot[sl]);
++						mx_snapshot_save(b);
++						mx_thumb_refresh();
++					} else ui_osd("Save failed");
++				} else if (act == MX_LOAD) {
++					if (state_load(gp.slot[sl])) ui_osd("State loaded");
++					else ui_osd("Load failed");
++					menuOpen = false;
++				} else if (act == MX_CLOSE) menuOpen = false;
++				else if (act == MX_QUIT) {
++					exitTo = GAME_QUIT_APP;
++					done = true; /* (not a break: the exit waits for the cover animation, see mx_quit_fade) */
++				}
++			}
++			if (menuOpen && !wasMenu && audio) {
++				SDL_PauseAudioDevice(audio, 1);
++				SDL_ClearQueuedAudio(audio);
++			}
+ 		} else if (menuOpen) {
+ 			if (!comboOpened) { /* (START just opened it: not also a close) */
+ 				if (btn_pressed(B_L) && curPage > 0) set_page(curPage - 1);
+@@ -10017,6 +10784,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			menuOpen = true, gbAskOpen = true, gbAskSel = 0; /* (GB-6, GB-7: restart now, or discard the changes) */
+ 		}
+ 		if (wasMenu && !menuOpen) {
++			if (mxOn()) mx_hints_wake();
+ 			if (noteOpen) note_done(true); /* (closed some other way: saved with what's typed) */
+ 			suppress_held();
+ 			if (cfg->barPinned) barOpen = true, barSince = SDL_GetTicks(); /* (pinned: back after the menu) */
+@@ -10044,14 +10812,46 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			ra_idle();
+ 			ui_clear();
+ 			draw_game();
+-			draw_menu();
++			if (mxOn()) {
++				if (!mxSnapDone) mx_snap_clean(), mxSnapDone = true;
++				mx_draw(ui_ren(0));
++				if (shotPending) {
++					shotPending = false;
++					take_screenshot(); /* (the menu as it is) */
++				}
++			} else draw_menu();
+ 			ui_present();
++			mx_quit_fade(&done, &quitFade, &quitFaded);
+ 			SDL_Delay(16);
+ 			next = SDL_GetPerformanceCounter() / freq;
+ 			continue;
+ 		}
+ 
+-		if (btn_pressed(B_L3) && modBtn != B_L3 && hkHold[HOLD_REWIND] != B_L3 && hkHold[HOLD_FF] != B_L3) bar_toggle(); /* (L3: the quick menu, as a swipe up, unless it's held to rewind or fast-forward) */
++		if (mxOn()) {
++			/* L2 (on release, if the menu wasn't open then): the other layout, not in the pinball games (they have one);
++			 * L3 (on release, not after a brightness change): the big screen below / above */
++			static bool l2Armed;
++			if (btn_pressed(B_L2)) l2Armed = true;
++			if (btn_released(B_L2) && l2Armed) {
++				l2Armed = false;
++				if (mx_l2_is_view()) toggle_press(); /* (L2 set to Toggle View) */
++				else if (!ui_stack_is_equal()) {
++					ui_stack_set_alt(!ui_stack_alt());
++					mx_toast(ui_stack_alt() ? "2.5x" : "Integer scaling");
++					forceMap = true;
++				}
++			}
++			if (btn_released(B_L3) && !mx_take_r3_used() && !ui_stack_is_equal()) {
++				ui_stack_set_flip(!ui_stack_flip());
++				forceMap = true;
++			}
++		} else if (btn_pressed(B_L3) && modBtn != B_L3 && hkHold[HOLD_REWIND] != B_L3 && hkHold[HOLD_FF] != B_L3) bar_toggle(); /* (L3: the quick menu, as a swipe up) */
++		bool mxFfHold = false;
++		if (mxOn()) {
++			mx_shortcuts(&mxFfHold, &exitTo, &done);
++			if (done) break;
++			if (mxReloaded) forceMap = true, mxReloaded = false;
++		}
+ 
+ 		/* ---- emulate */
+ 		uint32_t keys = 0;
+@@ -10070,7 +10870,11 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 				if (hkBtn[i] >= 0 && btnNow[hkBtn[i]]) suppress[hkBtn[i]] = true;
+ 			}
+ 		}
+-		if (!btnNow[modBtn] || modIsGame || ffMod) {
++		if (mxOn() && !ctl_four()) {
++			for (int i = 0; i < 10; ++i) {
++				if (mx_label_held(mxCtl[i])) keys |= mxCtlKey[i];
++			}
++		} else if (!btnNow[modBtn] || modIsGame || ffMod) {
+ 			/* the SNES layout only where it applies (Super Mario Advance 2: in
+ 			 * a level; on the world map R switches Mario and Luigi, and only A
+ 			 * enters a level) */
+@@ -10126,15 +10930,15 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			lastKeys = keys;
+ 		}
+ 
+-		bool rewinding = rewindHeld || (rewindOn && canRewind);
+-		bool ff = (ffHeld || ffOn) && !rewinding;
++		bool rewinding = !mxOn() && (rewindHeld || (rewindOn && canRewind));
++		bool ff = mxOn() ? (mxFfHold || mxFfToggle) : ((ffHeld || ffOn) && !rewinding);
+ 		ffBox = ff;
+ 		/* Max (ff_speed 0): as many frames as fit in about 70% of a display
+ 		 * frame (the rest for drawing it), up to FF_MAX_RUNS; the sound
+ 		 * thinned out by the last count */
+-		const bool ffMax = ff && cfg->ffSpeed <= 0;
++		const bool ffMax = !mxOn() && ff && cfg->ffSpeed <= 0;
+ 		static int maxRan = 4;
+-		int runs = ffMax ? FF_MAX_RUNS : ff ? cfg->ffSpeed : 1;
++		int runs = !ff ? 1 : mxOn() ? mx_ff_runs() : ffMax ? FF_MAX_RUNS : cfg->ffSpeed;
+ 		int thin = ffMax ? maxRan : runs; /* every thin-th sound sample kept */
+ 		/* Audio keeps flowing during fast-forward: every runs-th sample is kept,
+ 		 * so the device gets real-time worth of (sped-up) sound. Starving it
+@@ -10147,6 +10951,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 		health_frame(&hl, &(HealthFrame) { .frame = frameCount, .queuedNow = queuedNow, .freq = want.freq, .audio = audio != 0,
+ 		                                   .ff = ff, .rewinding = rewinding, .dropAudio = dropAudio,
+ 		                                   .mapBusy = mc && mapcap_busy(mc), .autoRaise = cfg->audioAuto });
++		if (audio && frameCount > 120 && queuedNow == 0 && !ff) audioPrefill = true; /* (MaxUI: the sound ran dry: the queue gets filled again) */
+ 		if (debug && audio && frameCount % 30 == 0) {
+ 			fprintf(stderr, "audio queue %d ms%s\n", queuedNow * 1000 / want.freq, ff ? " (ff)" : "");
+ 		}
+@@ -10180,7 +10985,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			if (i == 0 && aheadReady) aheadReady = false; /* emulated by the worker while the last frame was shown */
+ 			else run_frame(keys);
+ 			Uint64 raT0 = SDL_GetPerformanceCounter();
+-			ra_frame();
++			mxra_frame();
+ 			raT += SDL_GetPerformanceCounter() - raT0;
+ 			Uint64 audT0 = SDL_GetPerformanceCounter();
+ 			size_t got;
+@@ -10218,12 +11023,25 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 					 * dropped or repeated per chunk (at most ~0.1%, inaudible) while
+ 					 * the queue is a quarter off its target. */
+ 					if (pacedHz > 0 && bytes >= 8) {
++						/* (MaxUI) the sound queue is brought to audio_latency and kept there. A sample frame more or fewer
++						 * per chunk could not do it: the queue stayed at about a chunk (~15 ms) whatever audio_latency
++						 * said, and any frame that took longer made the sound crackle. Now: up to 0.6 % of the chunk,
++						 * spread along it, while the queue is a quarter off its target; and, when the game starts
++						 * or the queue ran dry, the missing part once as silence. */
+ 						int q = (int) (SDL_GetQueuedAudioSize(audio) / 4);
+-						if (q > hl.targetQueued * 5 / 4) bytes -= 4;
+-						else if (q < hl.targetQueued * 3 / 4 && bytes + 4 <= (int) sizeof(conv)) {
+-							memcpy((char*) conv + bytes, (char*) conv + bytes - 4, 4);
+-							bytes += 4;
++						if (audioPrefill && q < hl.targetQueued) {
++							static int16_t silence[2048 * 2];
++							for (int missing = hl.targetQueued - q; missing > 0; ) {
++								int n = SDL_min(missing, 2048);
++								SDL_QueueAudio(audio, silence, n * 4);
++								missing -= n;
++							}
+ 						}
++						audioPrefill = false;
++						int frames = bytes / 4, maxAdj = SDL_max(1, frames * (q < hl.targetQueued / 2 ? 15 : 6) / 1000), adj = 0; /* (1.5 % when far under, else 0.6 %) */
++						if (q > hl.targetQueued * 5 / 4) adj = -SDL_min(maxAdj, frames - 1);
++						else if (q < hl.targetQueued * 3 / 4 && frames + maxAdj <= 8192) adj = maxAdj;
++						bytes = mx_audio_stretch(conv, frames, adj) * 4;
+ 					}
+ 					int vol = ui_volume();
+ 					if (vol < 100) {
+@@ -10231,6 +11049,8 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 						int gain = vol * vol * 65536 / 10000;
+ 						for (int k = 0; k < bytes / 2; ++k) conv[k] = (int16_t) (conv[k] * gain >> 16);
+ 					}
++					if (mxOn()) mx_duck(conv, bytes / 2); /* (lower while the Mini Player's music plays) */
++					if (mxOn()) mx_sfx_mix(conv, bytes / 2, want.freq);
+ 					SDL_QueueAudio(audio, conv, bytes);
+ 				}
+ 			}
+@@ -10460,7 +11280,15 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 			draw_rewind();
+ 			draw_hint(); /* (under the bar, as it comes up) */
+ 			draw_bar();
+-			draw_toggle_btn();
++			if (mxOn()) {
++				{
++					SDL_Rect sr = ui_stack_small_rect();
++					mx_l2_label = mx_l2_is_view();
++					mx_hints_draw(ui_ren(0), ui_stack_flip(), ui_stack_is_equal(), sr.x, sr.w);
++				}
++				mx_overlay_draw(ui_ren(0), btnNow[B_L3] || btnNow[B_R3] || btnNow[B_HOME], btnNow[B_R3]);
++			}
++			if (!mxOn()) draw_toggle_btn();
+ 			/* (the keeper: the game and its sound go on if this is held up; not
+ 			 * for tests, whose frames are counted exactly) */
+ 			const bool keep = cfg->keepSound && audio && !ff && !rewinding && !noPace && !ui_scripted();
+@@ -10477,6 +11305,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 					keptTotal += kept;
+ 				}
+ 			}
++			mx_quit_fade(&done, &quitFade, &quitFaded);
+ 		}
+ 		Uint64 drawT1 = SDL_GetPerformanceCounter();
+ 		drawTicks += drawT1 - drawT0;
+@@ -10589,8 +11418,8 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
+ 		bug_finish(noteOpen ? noteText : "", out, sizeof(out));
+ 		noteOpen = false;
+ 	}
+-	auto_save();
+-	ra_game_end();
++	if (!powerOffSaved) auto_save();
++	mxra_end();
+ 	if (audio) SDL_CloseAudioDevice(audio);
+ 	if (audioConv) SDL_FreeAudioStream(audioConv);
+ 	ww_free();
+diff --git a/src/main.c b/src/main.c
+index 4fb0c06..026812e 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -34,6 +34,7 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <unistd.h>
++#include "gbads_stubs.h" /* (MaxUI: the (GBA) folder's supported games as Game Boy Advance DS) */
+ 
+ /* true if the folder has a .png in it */
+ static bool dir_has_png(const char* path) {
+@@ -70,6 +71,8 @@ static void on_crash(int sig) {
+ }
+ #endif
+ 
++int gbads_ra_fetch(const char* rom);
++
+ int main(int argc, char** argv) {
+ #ifdef __wasi__
+ 	/* the web player's capture worker: GBADS_CAPTURE_SERVE=CODE, the ROM last,
+@@ -79,11 +82,14 @@ int main(int argc, char** argv) {
+ 		return mapcap_web_serve(argv[argc - 1], getenv("GBADS_CAPTURE_SERVE"), t && *t == '1');
+ 	}
+ #endif
++	gbads_resolve_stubs(argc, argv);
+ 	for (int i = 1; i < argc; ++i) {
++		if (!strcmp(argv[i], "--sync-stubs") && i + 2 < argc) return gbads_sync_stubs(argv[i + 1], argv[i + 2]);
+ 		if (!strcmp(argv[i], "--version")) {
+ 			printf("GBA DS %s\n", GBADS_VERSION);
+ 			return 0;
+ 		}
++		if (!strcmp(argv[i], "--ra-fetch") && i + 1 < argc) return gbads_ra_fetch(argv[i + 1]);
+ 		/* --supported ROM: exit 0 if GBA DS has second-screen support for the
+ 		 * game (a profile for its code), 1 if not, 2 if it can't be read
+ 		 * (BananaOS's banana-play.sh: other games go to RetroArch) */
+diff --git a/src/ui.c b/src/ui.c
+index 1fac5d6..1e75739 100644
+--- a/src/ui.c
++++ b/src/ui.c
+@@ -1,6 +1,6 @@
+ #include <limits.h>
+ #include "ui.h"
+-
++#include "mxmenu.h"
+ #include "android.h"
+ #include "brand.h"
+ #include "drmlease.h"
+@@ -130,7 +130,7 @@ static void script_virtual_pad(void);
+ 
+ static uint32_t parse_btns(const char* s) {
+ 	static const char* names[B_COUNT] = { "A", "B", "X", "Y", "START", "SELECT", "HOME", "L", "R", "L2", "R2", "L3",
+-		                                  "UP", "DOWN", "LEFT", "RIGHT" };
++		                                  "UP", "DOWN", "LEFT", "RIGHT", "R3" };
+ 	uint32_t m = 0;
+ 	char buf[128];
+ 	snprintf(buf, sizeof(buf), "%s", s);
+@@ -629,7 +629,8 @@ bool ui_init(Config* c, bool wantDual) {
+ 	} else {
+ 		nViews = 1;
+ 		bool single = !strcmp(cfg->layout, "single");
+-		int ww = single ? 720 : 1440, wh = 480;
++		bool stack = !strcmp(cfg->layout, "stack");
++		int ww = single ? 720 : stack ? 720 : 1440, wh = stack ? 720 : 480;
+ 		if (getenv("SDL_BANANA_PANELS")) {
+ 			/* BananaOS (no compositor): Banana's SDL makes the display both
+ 			 * panels together; the window covers it, and is split like sway's */
+@@ -685,6 +686,45 @@ void ui_shutdown(void) {
+ 
+ static void layout_screens(void);
+ 
++/* layout = stack (MaxUI, one square screen): the game on top (3x, 720x480 in a 720x720 window), the map under it
++ * at half that size, centred. While the pause menu is open the "touch screen" (the one the menus use) is the
++ * whole window. */
++static bool stackMenu = false;
++static bool stackAlt = false;   /* the second stack layout: game 600x400, map 480x320 */
++static bool stackEqual = false; /* the pinball games: two screens of the same size */
++static bool stackFlip = false;  /* the big screen under the small one (Screen Swap) */
++
++bool ui_stack(void) { return !strcmp(cfg->layout, "stack"); }
++
++void ui_stack_menu(bool on) {
++	if (strcmp(cfg->layout, "stack") || stackMenu == on) return;
++	stackMenu = on;
++	ui_layout();
++}
++
++bool ui_stack_alt(void) { return stackAlt; }
++void ui_stack_set_alt(bool on) {
++	if (strcmp(cfg->layout, "stack") || stackAlt == on) return;
++	stackAlt = on;
++	ui_layout();
++}
++
++bool ui_stack_flip(void) { return stackFlip; }
++void ui_stack_set_flip(bool on) {
++	if (strcmp(cfg->layout, "stack") || stackFlip == on) return;
++	stackFlip = on;
++	ui_layout();
++}
++bool ui_stack_is_equal(void) { return stackEqual; }
++/* the small screen's rectangle in the window (the pinball games' two screens are the same width) */
++SDL_Rect ui_stack_small_rect(void) { return screens[stackEqual ? 0 : 1].rect; }
++
++void ui_stack_equal(bool on) {
++	if (strcmp(cfg->layout, "stack") || stackEqual == on) return;
++	stackEqual = on;
++	ui_layout();
++}
++
+ void ui_layout(void) {
+ 	layout_screens();
+ 	ui_layout_pictures();
+@@ -863,6 +903,29 @@ static void layout_screens(void) {
+ 		screens[1] = (Screen) { 0, { (w - tw1) / 2, th0, tw1, th1 } };
+ 		return;
+ 	}
++	if (!strcmp(cfg->layout, "stack")) {
++		if (stackEqual) {
++			/* two GBA screens (3:2) of one size, one over the other, as large as fit (the pinball games' table) */
++			int th = SDL_min(h / 2, w * 2 / 3), tw = th * 3 / 2;
++			nScreens = 2;
++			int y0 = (h - 2 * th) / 2;
++			screens[0] = (Screen) { 0, { (w - tw) / 2, stackFlip ? y0 + th : y0, tw, th } };
++			screens[1] = (Screen) { 0, { (w - tw) / 2, stackFlip ? y0 : y0 + th, tw, th } };
++			return;
++		}
++		int th = SDL_min(h * 2 / 3, w * 2 / 3), tw = th * 3 / 2; /* the game: 3:2 like the GBA, as large as fits */
++		if (stackAlt) {
++			/* the second layout: the game at 2.5x (600x400), the map at 2x (480x320) */
++			tw = SDL_min(w * 5 / 6, h * 5 / 9 * 3 / 2);
++			th = tw * 2 / 3;
++		}
++		int bw = stackAlt ? tw * 4 / 5 : tw / 2, bh = stackAlt ? th * 4 / 5 : th / 2;
++		nScreens = 2;
++		/* (flipped: the small screen on top, the big one under it) */
++		screens[0] = (Screen) { 0, { (w - tw) / 2, stackFlip ? h - th : 0, tw, th } };
++		screens[1] = stackMenu ? (Screen) { 0, { 0, 0, w, h } } : (Screen) { 0, { (w - bw) / 2, stackFlip ? 0 : th, bw, bh } };
++		return;
++	}
+ 	const char* lay = cfg->layout;
+ 	/* a hinge across the middle of one display (Surface Duo spanned over
+ 	 * both screens, issue #48): a screen each side of it, the hinge's
+@@ -923,7 +986,7 @@ static void layout_screens(void) {
+ }
+ 
+ static void sway_span(void) {
+-	if (!cfg->sway || !getenv("SWAYSOCK") || nViews != 1 || !strcmp(cfg->layout, "single")) return;
++	if (!cfg->sway || !getenv("SWAYSOCK") || nViews != 1 || !strcmp(cfg->layout, "single") || !strcmp(cfg->layout, "stack")) return;
+ 	char cmd[256];
+ 	snprintf(cmd, sizeof(cmd), "swaymsg '[pid=%d] fullscreen enable global' >/dev/null 2>&1", (int) getpid());
+ 	if (system(cmd) != 0) fprintf(stderr, "note: swaymsg global fullscreen failed\n");
+@@ -1402,6 +1465,7 @@ void ui_read_buttons(void) {
+ 	btnNow[B_L2] = l2;
+ 	btnNow[B_R2] = r2;
+ 	btnNow[B_L3] = phys[SDL_CONTROLLER_BUTTON_LEFTSTICK];
++	btnNow[B_R3] = phys[SDL_CONTROLLER_BUTTON_RIGHTSTICK];
+ 	btnNow[B_UP] = phys[SDL_CONTROLLER_BUTTON_DPAD_UP];
+ 	btnNow[B_DOWN] = phys[SDL_CONTROLLER_BUTTON_DPAD_DOWN];
+ 	btnNow[B_LEFT] = phys[SDL_CONTROLLER_BUTTON_DPAD_LEFT];
+@@ -1422,6 +1486,7 @@ void ui_read_buttons(void) {
+ 	if (k[SDL_SCANCODE_TAB]) btnNow[B_L2] = true;
+ 	if (k[SDL_SCANCODE_SPACE]) btnNow[B_R2] = true;
+ 	if (k[SDL_SCANCODE_Q]) btnNow[B_L3] = true;
++	if (k[SDL_SCANCODE_E]) btnNow[B_R3] = true;
+ 	if (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_F1] || k[SDL_SCANCODE_HOME] || k[SDL_SCANCODE_AC_HOME] ||
+ 	    k[SDL_SCANCODE_MENU] || k[SDL_SCANCODE_APPLICATION]) {
+ 		btnNow[B_HOME] = true;
+@@ -1994,6 +2059,7 @@ void ui_present(void) {
+ 	for (int i = 0; i < nViews; ++i) {
+ 		Uint64 vt0 = SDL_GetPerformanceCounter();
+ 		if (!views[i].retained) {
++			mx_tr_overlay(views[i].ren); /* MaxUI: the transition's grid, over the frame (nothing when none is running) */
+ 			SDL_RenderPresent(views[i].ren);
+ 			lastRedraws |= 1 << i;
+ 		}
+@@ -2250,6 +2316,49 @@ static SDL_Texture* shader_mask(int v, int dw, int dh, int gw, int gh, int kc) {
+ 	return pipe_pattern(v, dw, dh, gw, gh, sh, cfg->lcdStrength);
+ }
+ 
++/* The LCD grid at a scale that isn't a whole number (stack layout): one pixel
++ * line at each source pixel's edge, so every line is as sharp and as dark as
++ * the others (the fractional grid beats against the screen's pixels and shows
++ * as a mesh). The picture goes under it with nearest scaling, so each cell
++ * ends exactly where its line is. The line's strength is scaled by the cell's
++ * size to keep the overall darkness of a 4x grid (a quarter of each cell). */
++static SDL_Texture* pipe_grid_aligned(int v, int dw, int dh, int gw, int gh, int strength) {
++	strength = strength < 0 ? 0 : strength > 100 ? 100 : strength;
++	bool hit;
++	PipeEntry* e = pipe_lookup(pipeGrids[v], dw, dh, -(gw << 12 | gh) - 0x10000000, strength, &hit);
++	if (hit) return e->tex;
++	SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, dw, dh, 32, SDL_PIXELFORMAT_ARGB8888);
++	if (!s) return NULL;
++	bool* colLine = calloc((size_t) dw, 1);
++	bool* rowLine = calloc((size_t) dh, 1);
++	if (!colLine || !rowLine) {
++		free(colLine), free(rowLine);
++		SDL_FreeSurface(s);
++		return NULL;
++	}
++	for (int i = 1; i <= gw; ++i) colLine[(int) ((double) i * dw / gw + 0.5) - 1] = true;
++	for (int i = 1; i <= gh; ++i) rowLine[(int) ((double) i * dh / gh + 0.5) - 1] = true;
++	double cell = SDL_min((double) dw / gw, (double) dh / gh);
++	double k = SDL_min(1.0, strength / 100.0 * 0.25 * cell);
++	Uint8 c = (Uint8) (255 * (1 - k) + 0.5);
++	for (int y = 0; y < dh; ++y) {
++		Uint32* row = (Uint32*) ((Uint8*) s->pixels + y * s->pitch);
++		for (int x = 0; x < dw; ++x) {
++			Uint8 g = (colLine[x] || rowLine[y]) ? c : 255;
++			row[x] = 0xFF000000u | (g << 16) | (g << 8) | g;
++		}
++	}
++	free(colLine);
++	free(rowLine);
++	e->tex = SDL_CreateTextureFromSurface(views[v].ren, s);
++	SDL_FreeSurface(s);
++	if (e->tex) {
++		SDL_SetTextureBlendMode(e->tex, SDL_BLENDMODE_MOD);
++		SDL_SetTextureScaleMode(e->tex, SDL_ScaleModeNearest);
++	}
++	return e->tex;
++}
++
+ static void draw_pixels(SDL_Renderer* ren, int v, SDL_Texture* src, int w, int h, const SDL_Rect* dstp, int lcd);
+ 
+ void ui_image_pixels(int screen, SDL_Texture* const* texPerView, int w, int h, const char* mode, int lcd) {
+@@ -2302,6 +2411,15 @@ static void draw_pixels(SDL_Renderer* ren, int v, SDL_Texture* src, int w, int h
+ 		if (grid) SDL_RenderCopy(ren, grid, NULL, &dst);
+ 		return;
+ 	}
++	if (lcd && !strcmp(cfg->layout, "stack") && !exact) {
++		SDL_SetTextureScaleMode(src, SDL_ScaleModeNearest);
++		SDL_RenderCopy(ren, src, NULL, &dst);
++		SDL_Texture* grid = cfg->shader == SH_GRID || cfg->shader <= SH_OFF || cfg->shader >= SH_COUNT
++			? pipe_grid_aligned(v, dst.w, dst.h, gw, gh, cfg->lcdStrength)
++			: shader_mask(v, dst.w, dst.h, gw, gh, 0); /* (the other shaders: their own masks) */
++		if (grid) SDL_RenderCopy(ren, grid, NULL, &dst);
++		return;
++	}
+ 	if (lcd && (dst.w < gw * 3 || dst.h < gh * 3)) {
+ 		/* small cells (a 640x480 screen): the picture as without the grid,
+ 		 * then a grid made at the screen's resolution on top */
+@@ -3143,6 +3261,7 @@ void ui_osd(const char* fmt, ...) {
+ 	vsnprintf(osdText, sizeof(osdText), tr(fmt), ap);
+ 	va_end(ap);
+ 	osdUntil = ticks + 120;
++	if (ui_stack()) mx_notice(osdText), osdUntil = 0; /* (MaxUI draws its own) */
+ }
+ 
+ void ui_osd_long(const char* fmt, ...) {
+diff --git a/src/ui.h b/src/ui.h
+index 912be0f..a74c8b3 100644
+--- a/src/ui.h
++++ b/src/ui.h
+@@ -43,7 +43,7 @@ extern int nScreens;
+ /* Logical buttons (after face-button mapping). */
+ enum {
+ 	B_A, B_B, B_X, B_Y, B_START, B_SELECT, B_HOME, B_L, B_R, B_L2, B_R2, B_L3,
+-	B_UP, B_DOWN, B_LEFT, B_RIGHT, B_COUNT
++	B_UP, B_DOWN, B_LEFT, B_RIGHT, B_R3, B_COUNT
+ };
+ extern bool btnNow[B_COUNT], btnPrev[B_COUNT];
+ static inline bool btn_pressed(int b) {
+@@ -67,6 +67,15 @@ bool ui_render_reset(void);
+ /* ui.c's own textures let go, to be made again (after a wake) */
+ void ui_textures_reset(void);
+ void ui_layout(void);
++bool ui_stack(void); /* layout = stack */
++void ui_stack_menu(bool on); /* layout = stack: the menus take the whole window while they are open */
++bool ui_stack_alt(void);
++void ui_stack_set_alt(bool on); /* layout = stack: the second layout (game 600x400, map 480x320) */
++bool ui_stack_flip(void);
++void ui_stack_set_flip(bool on); /* layout = stack: the big screen at the bottom, the small one on top */
++bool ui_stack_is_equal(void);
++SDL_Rect ui_stack_small_rect(void);
++void ui_stack_equal(bool on); /* layout = stack: two screens of one size (pinball games) */
+ /* Call once per loop iteration: sway fixups, script ticks. */
+ void ui_tick(void);
+ uint64_t ui_ticks(void);

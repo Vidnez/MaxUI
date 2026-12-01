@@ -11,12 +11,14 @@
 
 #include <msettings.h>
 
+#include <SDL2/SDL_image.h>
 #include "defines.h"
 #include "platform.h"
 #include "api.h"
 #include "utils.h"
 
 #include "scaler.h"
+#include "transition.h"
 
 ///////////////////////////////
 
@@ -169,6 +171,11 @@ int PLAT_shouldWake(void) {
 	for (int i=0; i<INPUT_COUNT; i++) {
 		input = inputs[i];
 		while (read(input, &event, sizeof(event))==sizeof(event)) {
+			if (event.type==EV_KEY && event.value==1 && access("/tmp/musicd.active", F_OK)==0) { // musica: START / L1 / R1 con la pantalla apagada
+				const char* mc = NULL;
+				if (event.code==RAW_START) mc = "toggle\n"; else if (event.code==RAW_L1) mc = "prev\n"; else if (event.code==RAW_R1) mc = "next\n";
+				if (mc) { int mfd = open("/tmp/musicd.cmd", O_WRONLY|O_NONBLOCK); if (mfd>=0) { if (write(mfd, mc, strlen(mc))<0) {} close(mfd); } }
+			}
 			if (event.type==EV_KEY && event.code==RAW_POWER && event.value==0) return 1;
 		}
 	}
@@ -455,7 +462,7 @@ static void updateEffect(void) {
 			effect_path = RES_PATH "/line-3.png";
 		}
 		else if (effect.scale<5) {
-			effect_path = RES_PATH "/line-4.png";
+			effect_path = RES_PATH "/line-3.png";
 		}
 		else if (effect.scale<6) {
 			effect_path = RES_PATH "/line-5.png";
@@ -552,11 +559,118 @@ void PLAT_blitRenderer(GFX_Renderer* renderer) {
 	resizeVideo(vid.blit->true_w,vid.blit->true_h,vid.blit->src_p);
 }
 
+static struct {
+	SDL_Surface* pending;
+	SDL_Texture* texture;
+	int w, h;
+	int frames;
+} notice;
+
+void PLAT_showNotice(SDL_Surface* s, int frames) {
+	if (notice.pending) SDL_FreeSurface(notice.pending);
+	notice.pending = SDL_ConvertSurface(s, s->format, 0); // copia
+	notice.frames = frames;
+}
+
+static struct {
+	SDL_Surface* pending;
+	SDL_Texture* texture;
+	int w, h;
+	int frames;
+} toast;
+
+int PLAT_toastActive(void) {
+	return toast.pending != NULL || toast.frames > 0;
+}
+
+void PLAT_showToast(SDL_Surface* s, int frames) {
+	if (toast.pending) SDL_FreeSurface(toast.pending);
+	toast.pending = SDL_ConvertSurface(s, s->format, 0);
+	toast.frames = frames;
+}
+
+static struct {
+	SDL_Surface* pending;
+	SDL_Texture* texture;
+	int w, h;
+	int frames;
+} hud;
+
+// volume / brightness bar over the game (made by minarch)
+void PLAT_showHud(SDL_Surface* s, int frames) {
+	if (hud.pending) SDL_FreeSurface(hud.pending);
+	hud.pending = SDL_ConvertSurface(s, s->format, 0);
+	hud.frames = frames;
+}
+void PLAT_hudRefresh(int frames) {
+	if (hud.pending || hud.texture) hud.frames = frames;
+}
+
+static char shot_path[256];
+static volatile int shot_active = 0;
+static int shot_grabbed = 0;
+static Uint32 shot_t0 = 0;
+#define SHOT_RISE 70
+#define SHOT_FALL 180
+
+void PLAT_requestShot(const char* path) {
+	snprintf(shot_path, sizeof(shot_path), "%s", path);
+	shot_grabbed = 0;
+	shot_t0 = SDL_GetTicks();
+	shot_active = 1;
+}
+
+static void shot_grab(void) {
+	int w = 0, h = 0;
+	SDL_GetRendererOutputSize(vid.renderer, &w, &h);
+	if (w <= 0 || h <= 0) return;
+	SDL_Surface* sf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+	if (!sf) return;
+	if (SDL_RenderReadPixels(vid.renderer, NULL, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch) == 0) {
+		for (int y = 0; y < h; y++) {
+			Uint32* px = (Uint32*)((Uint8*)sf->pixels + y * sf->pitch);
+			for (int x = 0; x < w; x++) px[x] |= 0xFF000000u;
+		}
+		if (IMG_SavePNG(sf, shot_path) != 0) {
+			char* dot = strrchr(shot_path, '.');
+			if (dot) strcpy(dot, ".bmp");
+			SDL_SaveBMP(sf, shot_path);
+		}
+	}
+	SDL_FreeSurface(sf);
+}
+
+// MaxUI: transicion sobre el juego en vivo. api.c llama PLAT_transitionOverlay(reveal, p) cada cuadro; p<0 = sin transicion.
+static int tr_overlay_p = -1;
+static int tr_overlay_reveal = 0;
+void PLAT_transitionOverlay(int reveal, int p) { tr_overlay_reveal = reveal; tr_overlay_p = p; }
+static void drawTransitionOverlay(void) {
+	if (tr_overlay_p >= 0) TR_drawRenderer(vid.renderer, device_width, device_height, tr_overlay_reveal, tr_overlay_p);
+}
+
+// ultimo cuadro de juego presentado (textura + rectangulos): sirve para animar la salida (imagen a negro) al dormir o salir
+static struct { SDL_Texture* tex; SDL_Rect src, dst; int valid; } lastgame;
+int PLAT_transitionOutGame(void) {
+	if (!lastgame.valid || !lastgame.tex) return 0;
+	for (int p=0; ; p += 1000 * 17 / TR_MS) {
+		if (p > 1000) p = 1000;
+		SDL_RenderClear(vid.renderer);
+		SDL_RenderCopy(vid.renderer, lastgame.tex, &lastgame.src, &lastgame.dst);
+		if (effect.type!=EFFECT_NONE && vid.effect) SDL_RenderCopy(vid.renderer, vid.effect, &(SDL_Rect){0,0,lastgame.dst.w,lastgame.dst.h}, &lastgame.dst);
+		TR_drawRenderer(vid.renderer, device_width, device_height, 0, p);
+		SDL_RenderPresent(vid.renderer);
+		if (p >= 1000) break;
+	}
+	return 1;
+}
+
 void PLAT_flip(SDL_Surface* IGNORED, int ignored) {
 	if (!vid.blit) {
+		lastgame.valid = 0; // menus y pantallas: sin cuadro de juego
 		resizeVideo(device_width,device_height,FIXED_PITCH); // !!!???
 		SDL_UpdateTexture(vid.texture,NULL,vid.screen->pixels,vid.screen->pitch);
 		SDL_RenderCopy(vid.renderer, vid.texture, NULL,NULL);
+		drawTransitionOverlay();
 		SDL_RenderPresent(vid.renderer);
 		return;
 	}
@@ -614,16 +728,96 @@ void PLAT_flip(SDL_Surface* IGNORED, int ignored) {
 		dst_rect->h = h;
 	}
 	
+	lastgame.tex = target; lastgame.src = *src_rect; lastgame.dst = *dst_rect; lastgame.valid = 1;
 	SDL_RenderCopy(vid.renderer, target, src_rect, dst_rect);
 	
 	updateEffect();
 	if (vid.blit && effect.type!=EFFECT_NONE && vid.effect) {
 		SDL_RenderCopy(vid.renderer, vid.effect, &(SDL_Rect){0,0,dst_rect->w,dst_rect->h},dst_rect);
 	}
+		
+		// aviso: se crea la textura aquí para hacerlo siempre desde el hilo de video
+	if (notice.pending) {
+		if (notice.texture) SDL_DestroyTexture(notice.texture);
+		notice.texture = SDL_CreateTextureFromSurface(vid.renderer, notice.pending);
+		SDL_SetTextureBlendMode(notice.texture, SDL_BLENDMODE_BLEND);
+		notice.w = notice.pending->w;
+		notice.h = notice.pending->h;
+		SDL_FreeSurface(notice.pending);
+		notice.pending = NULL;
+	}
+	if (notice.texture && notice.frames>0) {
+		SDL_RenderCopy(vid.renderer, notice.texture, NULL, &(SDL_Rect){
+			SCALE1(PADDING), // esquina inferior izquierda
+			device_height - notice.h - SCALE1(PADDING),
+			notice.w, notice.h
+		});
+		notice.frames -= 1;
+	}
+
+	if (hud.pending) {
+		if (hud.texture) SDL_DestroyTexture(hud.texture);
+		hud.texture = SDL_CreateTextureFromSurface(vid.renderer, hud.pending);
+		SDL_SetTextureBlendMode(hud.texture, SDL_BLENDMODE_BLEND);
+		hud.w = hud.pending->w;
+		hud.h = hud.pending->h;
+		SDL_FreeSurface(hud.pending);
+		hud.pending = NULL;
+	}
+	if (hud.texture && hud.frames>0) {
+		SDL_RenderCopy(vid.renderer, hud.texture, NULL, &(SDL_Rect){
+			device_width - SCALE1(PADDING) - hud.w, // top right corner, as in the menus
+			SCALE1(PADDING),
+			hud.w, hud.h
+		});
+		hud.frames -= 1;
+	}
+
+	if (toast.pending) {
+		if (toast.texture) SDL_DestroyTexture(toast.texture);
+		toast.texture = SDL_CreateTextureFromSurface(vid.renderer, toast.pending);
+		SDL_SetTextureBlendMode(toast.texture, SDL_BLENDMODE_BLEND);
+		toast.w = toast.pending->w;
+		toast.h = toast.pending->h;
+		SDL_FreeSurface(toast.pending);
+		toast.pending = NULL;
+	}
+	if (toast.texture && toast.frames>0) {
+		int tx = (device_width - toast.w) / 2;
+		int tmin = SCALE1(PADDING + BUTTON_PADDING);
+		int tmax = device_width - SCALE1(PADDING);
+		if (tx < tmin) tx = tmin;
+		if (tx + toast.w > tmax) tx = tmax - toast.w;
+		SDL_RenderCopy(vid.renderer, toast.texture, NULL, &(SDL_Rect){
+			tx,
+			SCALE1(PADDING),
+			toast.w, toast.h
+		});
+		toast.frames -= 1;
+	}
 	
-	// uint32_t then = SDL_GetTicks();
+	drawTransitionOverlay(); // MaxUI: encima de todo lo dibujado en este cuadro
+	
+	if (shot_active) {
+		Uint32 dt = SDL_GetTicks() - shot_t0;
+		int alpha = 0;
+		if (!shot_grabbed && dt >= SHOT_RISE) { shot_grab(); shot_grabbed = 1; }
+		if (dt < SHOT_RISE) alpha = (int)(255 * dt / SHOT_RISE);
+		else if (dt < SHOT_RISE + SHOT_FALL) alpha = (int)(255 * (SHOT_RISE + SHOT_FALL - dt) / SHOT_FALL);
+		else shot_active = 0;
+		if (alpha > 0) {
+			Uint8 pr, pg, pb, pa;
+			SDL_BlendMode pm;
+			SDL_GetRenderDrawColor(vid.renderer, &pr, &pg, &pb, &pa);
+			SDL_GetRenderDrawBlendMode(vid.renderer, &pm);
+			SDL_SetRenderDrawBlendMode(vid.renderer, SDL_BLENDMODE_BLEND);
+			SDL_SetRenderDrawColor(vid.renderer, 255, 255, 255, alpha);
+			SDL_RenderFillRect(vid.renderer, NULL);
+			SDL_SetRenderDrawBlendMode(vid.renderer, pm);
+			SDL_SetRenderDrawColor(vid.renderer, pr, pg, pb, pa);
+		}
+	}
 	SDL_RenderPresent(vid.renderer);
-	// LOG_info("SDL_RenderPresent blocked for %ims\n", SDL_GetTicks()-then);
 	vid.blit = NULL;
 }
 
@@ -675,7 +869,8 @@ void PLAT_getBatteryStatus(int* is_charging, int* charge) {
 	// wifi status, just hooking into the regular PWR polling
 	char status[16];
 	getFile("/sys/class/net/wlan0/operstate", status,16);
-	online = prefixMatch("up", status);
+	online = prefixMatch("up", status) ? 1 : 0;
+	if (access("/tmp/minui_bt_on", F_OK)==0) online |= 2;
 }
 
 void PLAT_enableBacklight(int enable) {
@@ -698,16 +893,21 @@ void PLAT_powerOff(void) {
 
 ///////////////////////////////
 
-#define GOVERNOR_PATH "/sys/devices/system/cpu/cpufreq/policy0/scaling_setspeed"
 void PLAT_setCPUSpeed(int speed) {
-	int freq = 0;
-	switch (speed) {
-		case CPU_SPEED_MENU: 		freq =  600000; break;
-		case CPU_SPEED_POWERSAVE:	freq = 1104000; break;
-		case CPU_SPEED_NORMAL: 		freq = 1608000; break;
-		case CPU_SPEED_PERFORMANCE: freq = 1992000; break;
-	}
-	putInt(GOVERNOR_PATH, freq);
+	// 1. Activar el gobernador conservador nativo
+	system("echo conservative > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor");
+	
+	// 2. Configurar los limites de frecuencias de tu script
+	system("echo 408000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq");
+	system("echo 1416000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq");
+	
+	// 3. Inyectar los parametros de optimizacion fina de tu conservative perfil
+	system("echo 200000 > /sys/devices/system/cpu/cpufreq/conservative/sampling_rate");
+	system("echo 1 > /sys/devices/system/cpu/cpufreq/conservative/sampling_down_factor");
+	system("echo 90 > /sys/devices/system/cpu/cpufreq/conservative/up_threshold");
+	system("echo 40 > /sys/devices/system/cpu/cpufreq/conservative/down_threshold");
+	system("echo 5 > /sys/devices/system/cpu/cpufreq/conservative/freq_step");
+	system("echo 1 > /sys/devices/system/cpu/cpufreq/conservative/ignore_nice_load");
 }
 
 void PLAT_setRumble(int strength) {

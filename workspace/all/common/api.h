@@ -90,6 +90,10 @@ enum {
 	ASSET_SCROLL_DOWN,
 	
 	ASSET_WIFI,
+	ASSET_BLUETOOTH,
+	ASSET_WIFI_BLUETOOTH,
+	ASSET_MODE_MINUI,
+	ASSET_MODE_PICO,
 	
 	ASSET_COUNT,
 };
@@ -192,6 +196,7 @@ void GFX_blitButton(char* hint, char*button, SDL_Surface* dst, SDL_Rect* dst_rec
 void GFX_blitMessage(TTF_Font* font, char* msg, SDL_Surface* dst, SDL_Rect* dst_rect);
 
 int GFX_blitHardwareGroup(SDL_Surface* dst, int show_setting);
+extern int GFX_clockOwn;
 void GFX_blitHardwareHints(SDL_Surface* dst, int show_setting);
 int GFX_blitButtonGroup(char** hints, int primary, SDL_Surface* dst, int align_right);
 

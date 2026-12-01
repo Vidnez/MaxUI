@@ -1,110 +1,185 @@
-# MinUI
+<div align="center">
+<img width="720" height="200" alt="logomaxui" src="https://github.com/user-attachments/assets/a30600ae-5d68-4cd7-a706-1d869885a7a4" />
+</div>
 
-MinUI is a focused, custom launcher and libretro frontend for [a variety of retro handhelds](#supported-devices).
+# MaxUI
 
-<img src="github/minui-main.png" width=320 /> <img src="github/minui-menu-gbc.png" width=320 /> 
+MaxUI is a reinterpretation of MinUI for the RGB30.
+
+
+
+
+
 
 ## Features
 
-- Simple launcher, simple SD card
-- No settings or configuration
-- No boxart, themes, or distractions
-- Automatically hides hidden files
-  and extension and region/version 
-  cruft in display names
-- Consistent in-emulator menu with
-  quick access to save states, disc
-  changing, and emulator options
-- Automatically sleeps after 30 seconds 
-  or press POWER to sleep (and wake)
-- Automatically powers off while asleep
-  after two minutes or hold POWER for
-  one second
-- Automatically resumes right where
-  you left off if powered off while
-  in-game, manually or while asleep
-- Resume from manually created, last 
-  used save state by pressing X in 
-  the launcher instead of A
-- Streamlined emulator frontend 
-  (minarch + libretro cores)
-- Single SD card compatible with
-  multiple devices from different
-  manufacturers
+- Game Switcher
+- Cheat support
+- RetroAchievements (online and offline)
+- Music Player
+- File transfer via SSH and HTTP
+- Minarch-style menu for Pico-8 and Nintendo DS
+- Pico-8 save states
+- Mouse emulation for Pico-8
+- Home screen with dedicated sections for MinUI, RetroAchievements, and Pico-8
+- Screenshot viewer
+- Automatic time sync
+- Bluetooth audio support
+- Save State Manager
+- OTA Updates
+- Automatically sleeps after 30 seconds or press POWER to sleep (and wake)
+- Automatically powers off while asleep after two minutes or hold POWER for one second
+- Automatically resumes right where you left off if powered off while in-game, manually or while asleep
 
-You can [grab the latest version here](https://github.com/shauninman/MinUI/releases).
 
-> Devices with a physical power switch
-> use MENU to sleep and wake instead of
-> POWER. Once asleep the device can safely
-> be powered off manually with the switch.
 
-## Supported consoles
 
-Base:
+## Screenshots
 
-- Game Boy
-- Game Boy Color
-- Game Boy Advance
-- Nintendo Entertainment System
-- Super Nintendo Entertainment System
-- Sega Genesis
-- PlayStation
+| Game Switcher | Cheats | Time Zone |
+| --------- | --------- | --------- |
+| <img width="360" height="360" alt="20261026-183801" src="https://github.com/user-attachments/assets/3fa1282c-ceb3-44b0-8475-9a6cb1bda985" /> | <img width="360" height="360" alt="20261026-183811" src="https://github.com/user-attachments/assets/87032897-64c4-4be3-b02c-5e7c24fdcb39" /> | <img width="360" height="360" alt="20261026-183853" src="https://github.com/user-attachments/assets/1d620cef-b1ee-4053-a123-217993d1baad" /> |
 
-Extras:
 
-- Neo Geo Pocket (and Color)
-- Pico-8
-- Pokémon mini
-- Sega Game Gear
-- Sega Master System
-- Super Game Boy
-- TurboGrafx-16 (and TurboGrafx-CD)
-- Virtual Boy
+<table>
+  <tr>
+    <th colspan="3" align="center">RetroAchievements</th>
+  </tr>
+  <tr>
+    <td align="center">
+    <img width="360" height="360" alt="20261027-034330" src="https://github.com/user-attachments/assets/beae4132-3290-435b-a0ef-ac3a0e68f70d" />
+    </td>
+    <td align="center">
+      <img width="360" height="360" alt="20261027-092947" src="https://github.com/user-attachments/assets/33eb3eef-ffe2-4222-ab6b-0ae0e5250cff" />
+    <td align="center">
+    <img width="360" height="360" alt="20261027-093002" src="https://github.com/user-attachments/assets/614091d5-7916-45ca-afb5-facc599a2f36" />
+  </tr>
+</table>
 
-## Supported Devices
+<table>
 
-| Device | Added | Status |
-| -- | -- | -- |
-| Anbernic RG28xx | MinUI-20240429b-2 | Legacy |
-| Anbernic RG34xx | MinUI-20241227-0 | Legacy |
-| Anbernic RG34xxSP | MinUI-20250920-0 | Legacy |
-| Anbernic RG35xx | MinUI-20230922b-2 | Legacy |
-| Anbernic RG35xx Plus | MinUI-20240106b-0 | Legacy |
-| Anbernic RG35xxH | MinUI-20240120b-1 | Legacy |
-| Anbernic RG35xxSP | MinUI-20240525-0 | Legacy |
-| Anbernic RG40xxH | MinUI-20240717-1 | Legacy |
-| Anbernic RG40xxV | MinUI-20240831-0 | Legacy | 
-| Anbernic RG CubeXX | MinUI-202401028-0 | Legacy | 
-| GKD Pixel | MinUI-20240120b-1 | Legacy |
-| M17 | MinUI-20231126b-2 | Legacy |
-| MagicX XU Mini M | MinUI-20240831-0 | Legacy | 
-| MagicX Mini Zero 28 | MinUI-20250111-0 | Legacy |
-| Miyoo A30 | MinUI-20240705-0 | Legacy |
-| Miyoo Flip | MinUI-20250111-0 | Legacy |
-| Miyoo Mini | MinUI-20230922b-2 | Legacy |
-| Miyoo Mini Flip | MinUI-20251023-0 | Legacy |
-| Miyoo Mini Plus | MinUI-20230922b-2 | Legacy |
-| Powkiddy RGB30 | MinUI-20231014b-1 | Legacy |
-| Trimui Brick | MinUI-20241028-0 | Legacy |
-| Trimui Smart | MinUI-20230922b-2 | Legacy |
-| Trimui Smart Pro | MinUI-20231111b-2 | Legacy |
+  <tr>
+    <th colspan="3" align="center">Music Player & Image Viewer</th>
+  </tr>
 
+  <tr>
+    <td align="center">
+   <img width="360" height="360" alt="20261026-184146" src="https://github.com/user-attachments/assets/b7107aed-4593-48c6-b7c7-ec5dc21d9306" />
+   </td>
+    <td align="center">
+     <img width="360" height="360" alt="20261026-184117" src="https://github.com/user-attachments/assets/91d29ce3-0d68-487c-b6c7-9aed6223da17" />
+    </td>
+    <td align="center">
+    <img width="360" height="360" alt="20261027-004334" src="https://github.com/user-attachments/assets/5464336b-3d27-4ec3-afbc-8d84b5f6ec4c" />
+  </tr>
+</table>
+<table>
+ <tr>
+    <th colspan="1" align="center">Music Player Visualizers</th>
+  </tr>
+  <td align="center">
+   <img width="1500" height="260" alt="out" src="https://github.com/user-attachments/assets/75faeb00-4176-4352-84a5-91eba42bb5ac" />
+   </td>
+</table>
+
+
+> [!TIP]
+> The Media Player runs MP3s, Audiobooks and images from the "Music" "Audiobooks" and "Screenshots" folders on the SD card in slot 2.
+
+| MinUI Mode | Pico-8 Mode | RA Mode |
+| --------- | --------- | --------- |
+| <img width="360" height="360" alt="20261023-035832" src="https://github.com/user-attachments/assets/3bd49446-d325-4d47-8bbd-6ae5bb991171" />| <img width="360" height="360" alt="20261026-183944" src="https://github.com/user-attachments/assets/00a752f0-4a5c-4f54-834f-71574eeb904f" />| <img width="360" height="360" alt="20261026-185144" src="https://github.com/user-attachments/assets/6f6769f0-0178-4f5b-ac29-4df5264e3b77" />|
 > [!NOTE]
-> **Active** actively working on compatibility and improvements specific to this device  
-> **Maintained** inheriting improvements to common functionality  
-> **Legacy** will be retired in a future update  
-> **Retired** removed from repo, no longer updated or packaged with new releases
+>  - **MinUI:**  Classic home screen layout.
+>  - **Pico-8:**  Automatically downloads your favorite Splore games and shows them in a grid. 
+>  - **RA:**  Your RetroAchievements profile details.
 
-## Legacy versions
+<table>
 
-The original Trimui Model S version of MinUI (2021/04/03-2021/08/06) has been archived [here](https://github.com/shauninman/MinUI-Legacy-Trimui-Model-S).
+  <tr>
+    <th colspan="3" align="center">Options</th>
+  </tr>
 
-The sequel, MiniUI for the Miyoo Mini (2022/04/20-2022/10/23), has been archived [here](https://github.com/shauninman/MiniUI-Legacy-Miyoo-Mini).
+  <tr>
+    <td align="center">
+   <img width="360" height="360" alt="20261026-183831" src="https://github.com/user-attachments/assets/d6f971ba-eeaf-4b0c-b939-fc8ec98b7e77" />
+    </td>
+    <td align="center">
+    <img width="360" height="360" alt="20261026-183909" src="https://github.com/user-attachments/assets/17385ee2-a16a-4c03-8f5b-38357e6fbfa1" />
+    </td>
+    <td align="center">
+    <img width="360" height="360" alt="20261026-183903" src="https://github.com/user-attachments/assets/d634a546-9ce1-4a5a-802b-11e94ea6b926" />
 
-The return of MinUI for the original Anbernic RG35XX (2023/02/26-2023/03/26) has been archived [here](https://github.com/shauninman/MinUI-Legacy-RG35XX).
 
-The current MinUI which introduced support for multiple devices starting with the Trimui Smart, Miyoo Mini (and Plus), and the original Anbernic RG35XX was released on [2023/09/22][init-release] with the initial functional commit 6 months earlier on [2023/03/27][init-commit].
+</table>
 
-[init-release]:https://github.com/shauninman/MinUI/releases/tag/v20230922b-2
-[init-commit]:https://github.com/shauninman/MinUI/commit/53e0296ea5a2794290fb5783765af6cee0063445#diff-b993e61ab6e66a19b67c88cfb98261aa9267d250de8bb56463662f67aae1a558
+<table>
+
+  <tr>
+    <th colspan="3" align="center">HTTP File Transfer</th>
+  </tr>
+
+  <tr>
+    <td align="center">
+   <img width="722" height="503" alt="Captura de pantalla 2026-10-26 a la(s) 6 47 40 PM@2x" src="https://github.com/user-attachments/assets/1d249d35-31b6-4dec-b3ee-995dfe8a5152" />
+    </td>
+    <td align="center">
+    <img width="722" height="503" alt="Captura de pantalla 2026-10-26 a la(s) 6 47 51 PM@2x" src="https://github.com/user-attachments/assets/89f24d75-9d5d-49a3-9b20-40a381bf6598" />
+    </td>
+    <td align="center">
+    <img width="722" height="503" alt="Captura de pantalla 2026-10-26 a la(s) 6 48 34 PM@2x" src="https://github.com/user-attachments/assets/57655765-1554-42dc-8471-f53eafbe34f6" />
+
+</table>
+
+<img width="1100" height="1150" alt="controls" src="https://github.com/user-attachments/assets/3d7f4bfd-a5ef-4a05-b353-7f06de4044e0" />
+
+
+> [!IMPORTANT]
+> ## Installation
+> 1. **Format the Slot 1 SD card** and flash the `MOSS-RGB30-MaxUI.img.gz` image using a tool like **Balena Etcher**.
+> 2. **Format the Slot 2 SD card** and copy the `MaxUI.zip` file to its root directory. (Also, add your copy of the Raspberry Pi version of the Pico-8 `.zip` file, purchased from [Lexaloffle](https://lexaloffle.com), to the root directory).
+> 3. **Insert both SD cards** into the console and power it on. The installation process may take a few minutes, and the console will reboot automatically.
+> 4. **Once on the home screen**, you can start configuring the frontend by pressing **L3** or **R3** to access the **MaxUI Options** menu.
+> 5. Make sure your ROMs are **unzipped and extracted** to their correct extensions. The only exception is **Arcade**, those need to stay in .**zip** format.
+
+---
+> [!NOTE]
+>#### Setting up RetroAchievements (RA Mode)
+>To use RA Mode, you need to configure your internet connection and account details:
+>1. **Connect to Wi-Fi:** Go to `Connectivity` > `Wi-Fi` and set up your network.
+>2. **Link your Account:** Go to the `RetroAchievements` menu and configure your profile.
+>3. **Enter your API Key:** You must enter your RetroAchievements API key via the web-based File Transfer tool.
+   >* To enable it, navigate to `Connectivity` > `Wi-Fi` > `File Transfer`.
+   >* Once activated, press **(A)** to view the connection details and access it from your computer's browser.
+
+> [!TIP]
+> #### Adding Cheats
+>To add cheats to your games, simply extract the `Cheats.zip` file directly to the root directory of the **Slot 2 SD card**.
+
+## Credits & Attribution
+
+This project stands on the shoulders of giants. Special thanks to:
+
+* **[Shauninman](https://github.com/shauninman):** For the incredible base architecture of MinUI.
+* **[JELOS Team / Just Enough Linux OS](https://github.com/JustEnoughLinuxOS):** For their major contributions to the underlying system code, scripts, and hardware optimization that made this fork possible on the RGB30.
+* **[kyannon](https://github.com/kyannon):** For [GBA-DS](https://github.com/kyannon/gba-ds), the base of GBADS.pak.
+* **[josegonzalez](https://github.com/josegonzalez):** For [minui-pico-8-pak](https://github.com/josegonzalez/minui-pico-8-pak), the origin of the Pico-8 save state code.
+* **[libretro](https://github.com/libretro):** For the emulator cores, and **[RetroAchievements](https://retroachievements.org)** for [rcheevos](https://github.com/RetroAchievements/rcheevos).
+* **[FFmpeg](https://ffmpeg.org)** (LGPL build by [BtbN](https://github.com/BtbN/FFmpeg-Builds)), used by the Music Player.
+* The MOSS image used by MaxUI is built from [this fork](https://github.com/Vidnez/Moss-MaxUI-RGB30).
+
+The full list of third-party software, with versions, licenses and source links, is in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Source code
+
+The source of the MaxUI binaries is in this repository: the frontend and its changes to MinUI in `workspace/`, the GBA dual screen package in `gbads-maxui/`, the SDL2 patch used by the NDS pak in `sdl2-patch/`, and the FBNeo patch in `workspace/rgb30/cores/patches/`. Each release tag contains the source of the binaries published in that release. MaxUI is built with the MinUI Docker toolchain for the `rgb30` platform.
+
+## License
+
+The original MaxUI files are released under the [MIT License](LICENSE). That license covers only the original MaxUI work. Everything else keeps its own license, listed in [THIRD_PARTY.md](THIRD_PARTY.md), including:
+
+* MinUI, by Shaun Inman, which MaxUI is based on.
+* Components under the GPL and LGPL (for example GBADS, FFmpeg and some of the emulator cores and libraries), whose source is linked from THIRD_PARTY.md.
+* **DraStic**, used by the NDS pak, which is proprietary software by its author and is included unmodified. It is not covered by the MIT License.
+* **Pico-8** is not included. You need your own copy, purchased from [Lexaloffle](https://lexaloffle.com).
+ 

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <math.h>
 #include <sys/ioctl.h>
@@ -17,6 +18,8 @@
 #include "defines.h"
 #include "api.h"
 #include "utils.h"
+#define TR_FLAG_PATH SHARED_USERDATA_PATH "/transitions_off"
+#include "transition.h"
 
 ///////////////////////////////
 
@@ -75,6 +78,7 @@ static struct PWR_Context {
 	int can_sleep;
 	int can_poweroff;
 	int can_autosleep;
+	int keep_alive; // SSH / File Transfer activos: la pantalla se apaga pero la consola no
 	int requested_sleep;
 	int requested_wake;
 	
@@ -144,6 +148,10 @@ SDL_Surface* GFX_init(int mode) {
 	asset_rects[ASSET_SCROLL_UP]		= (SDL_Rect){SCALE4(97,23,24, 6)};
 	asset_rects[ASSET_SCROLL_DOWN]		= (SDL_Rect){SCALE4(97,31,24, 6)};
 	asset_rects[ASSET_WIFI]				= (SDL_Rect){SCALE4(95,39,14,10)};
+	asset_rects[ASSET_BLUETOOTH]		= (SDL_Rect){SCALE4(95,51,14,10)};
+	asset_rects[ASSET_WIFI_BLUETOOTH]	= (SDL_Rect){SCALE4(95,63,14,10)};
+	asset_rects[ASSET_MODE_MINUI]		= (SDL_Rect){SCALE4(25,65,16,16)};
+	asset_rects[ASSET_MODE_PICO]		= (SDL_Rect){SCALE4(45,65,16,16)};
 	asset_rects[ASSET_HOLE]				= (SDL_Rect){SCALE4( 1,63,20,20)};
 	
 	char asset_path[MAX_PATH];
@@ -205,9 +213,65 @@ void GFX_startFrame(void) {
 	frame_start = SDL_GetTicks();
 }
 
+// transiciones (MaxUI Options > Transitions): "in" se pide y se ejecuta en el siguiente flip; "out" cubre la pantalla actual de negro
+static int tr_in_pending = 0;
+__attribute__((weak)) void PLAT_transitionOverlay(int reveal, int p) {} // la plataforma (platform.c) la redefine
+// subida gradual del volumen (1 s) al empezar la revelada sobre el juego: esconde el chasquido del arranque del audio
+static volatile int snd_fade_on = 0;
+static volatile int snd_fade_pos = 0;
+static int tr_live_mode = 0; // 1 = hay un juego corriendo: la revelada se dibuja sobre cada cuadro vivo, sin detener juego ni audio
+static int tr_live_active = 0;
+static int tr_live_p = 0; // avanza por cuadro (no por reloj): si el juego se detiene al cargar, la animacion no se pierde
+static void TR_flipNow(SDL_Surface* screen) { PLAT_flip(screen, 1); }
+int GFX_transitionOn(void) { return TR_enabled(); }
+void GFX_transitionSet(int on) { TR_setEnabled(on); }
+void GFX_transitionInRequest(void) { tr_in_pending = 1; }
+void SND_fadeIn(void) { snd_fade_pos = 0; snd_fade_on = 1; } // el audio del juego sube de silencio al nivel configurado en 1 s (con o sin transicion)
+void GFX_transitionHold(int ms) { TR_holdMs = ms; }
+void GFX_transitionLive(int on) { tr_live_mode = on; }
+// ultimo cuadro de menu realmente mostrado: la salida (imagen a negro) parte de esto y no de lo que "screen" tenga en ese instante
+// (un menu puede haber limpiado la superficie sin llegar a mostrarla, y eso se veria como un destello negro antes de la animacion)
+static SDL_Surface* tr_last = NULL;
+static void TR_remember(SDL_Surface* s) {
+	if (tr_live_mode || !s || !TR_enabled()) return;
+	if (!tr_last || tr_last->w!=s->w || tr_last->h!=s->h || tr_last->format->format!=s->format->format) {
+		if (tr_last) SDL_FreeSurface(tr_last);
+		tr_last = SDL_ConvertSurface(s, s->format, 0);
+		if (tr_last) SDL_SetSurfaceBlendMode(tr_last, SDL_BLENDMODE_NONE);
+		return;
+	}
+	SDL_BlitSurface(s, NULL, tr_last, NULL);
+}
+__attribute__((weak)) int PLAT_transitionOutGame(void) { return 0; } // la plataforma (platform.c) la redefine
+static int tr_blackout = 0; // tras la salida al abrir un juego: el resto del cuadro en curso no se muestra (evita ver el Home otra vez)
+static int TR_outRun(void) {
+	if (!TR_enabled()) return 0;
+	if (tr_live_mode) { return PLAT_transitionOutGame(); } // en juego: se cubre el ultimo cuadro del juego con la cuadricula
+	if (!gfx.screen || !tr_last || tr_last->w!=gfx.screen->w || tr_last->h!=gfx.screen->h) return 0; // aun no se mostro nada
+	SDL_BlitSurface(tr_last, NULL, gfx.screen, NULL);
+	TR_run(gfx.screen, 0, TR_flipNow);
+	return 1;
+}
+void GFX_transitionOut(void) { TR_outRun(); }
+// salida para abrir un juego: despues de quedar en negro no se vuelve a presentar nada (minui aun termina el cuadro actual y dibujaria el Home)
+void GFX_transitionOutHold(void) { if (TR_outRun()) tr_blackout = 1; }
 void GFX_flip(SDL_Surface* screen) {
+	if (tr_blackout) return;
+	if (tr_in_pending) {
+		tr_in_pending = 0;
+		if (TR_enabled()) {
+			if (tr_live_mode) { tr_live_active = 1; tr_live_p = 0; }
+			else { TR_run(screen, 1, TR_flipNow); TR_remember(screen); return; }
+		}
+	}
+	if (tr_live_active) {
+		if (tr_live_p > 1000) { tr_live_active = 0; PLAT_transitionOverlay(0, -1); }
+		else { PLAT_transitionOverlay(1, tr_live_p); tr_live_p += 1000 * 17 / TR_MS; } // ~20 cuadros a 60 fps
+	}
+	else PLAT_transitionOverlay(0, -1);
 	int should_vsync = (gfx.vsync!=VSYNC_OFF && (gfx.vsync==VSYNC_STRICT || frame_start==0 || SDL_GetTicks()-frame_start<FRAME_BUDGET));
 	PLAT_flip(screen, should_vsync);
+	TR_remember(screen);
 }
 void GFX_sync(void) {
 	uint32_t frame_duration = SDL_GetTicks() - frame_start;
@@ -537,6 +601,33 @@ void GFX_blitPill(int asset, SDL_Surface* dst, SDL_Rect* dst_rect) {
 	}
 	GFX_blitAsset(asset, &(SDL_Rect){r,0,r,h}, dst, &(SDL_Rect){x,y});
 }
+// Pill drawn in any color: the white pill of the asset sheet is tinted (the sheet is restored right after)
+void GFX_blitPillTint(SDL_Surface* dst, SDL_Rect* dst_rect, int cr, int cg, int cb) {
+	int asset = ASSET_WHITE_PILL;
+	int x = dst_rect->x;
+	int y = dst_rect->y;
+	int w = dst_rect->w;
+	int h = dst_rect->h;
+
+	if (h==0) h = asset_rects[asset].h;
+
+	int r = h / 2;
+	if (w < h) w = h;
+	w -= h;
+
+	// the caps are scaled when the pill is lower than the asset (small tags)
+	SDL_Rect ar = asset_rects[asset];
+	int ah = ar.h, ar2 = ah / 2;
+	SDL_SetSurfaceColorMod(gfx.assets, cr, cg, cb);
+	SDL_BlitScaled(gfx.assets, &(SDL_Rect){ar.x, ar.y, ar2, ah}, dst, &(SDL_Rect){x, y, r, h});
+	x += r;
+	if (w>0) {
+		SDL_FillRect(dst, &(SDL_Rect){x,y,w,h}, SDL_MapRGB(dst->format, cr, cg, cb));
+		x += w;
+	}
+	SDL_BlitScaled(gfx.assets, &(SDL_Rect){ar.x + ar2, ar.y, ar2, ah}, dst, &(SDL_Rect){x, y, r, h});
+	SDL_SetSurfaceColorMod(gfx.assets, 255, 255, 255);
+}
 void GFX_blitRect(int asset, SDL_Surface* dst, SDL_Rect* dst_rect) {
 	int x = dst_rect->x;
 	int y = dst_rect->y;
@@ -556,6 +647,149 @@ void GFX_blitRect(int asset, SDL_Surface* dst, SDL_Rect* dst_rect) {
 	SDL_FillRect(dst, &(SDL_Rect){x+r,y+h-r,w-d,r}, c);
 	GFX_blitAsset(asset, &(SDL_Rect){r,r,r,r}, dst, &(SDL_Rect){x+w-r,y+h-r});
 }
+// estilo de bateria (MaxUI Options > Battery Style): Percentage (aro con el numero) es el predeterminado; el archivo existe = Icon
+#define BATICON_FLAG SHARED_USERDATA_PATH "/battery_icon"
+static uint32_t batpct_checked_at = 0;
+static int batpct_on = 1;
+int GFX_batteryPercentOn(void) {
+	uint32_t now = SDL_GetTicks();
+	if (!batpct_checked_at || now-batpct_checked_at>1000) {
+		batpct_checked_at = now ? now : 1;
+		batpct_on = access(BATICON_FLAG, F_OK)!=0;
+	}
+	return batpct_on;
+}
+// lo usa Options: cambia el archivo y la lectura guardada al mismo tiempo (sin esperar el segundo de cache)
+void GFX_batteryPercentSet(int on) {
+	if (on) unlink(BATICON_FLAG);
+	else {
+		FILE* f = fopen(BATICON_FLAG, "w");
+		if (f) { fputs("1\n", f); fclose(f); }
+	}
+	sync();
+	batpct_on = on;
+	batpct_checked_at = SDL_GetTicks() ? SDL_GetTicks() : 1;
+}
+// pwr.charge solo tiene 6 escalones (100/80/60/40/20/10): el numero lee la capacidad real, igual que los overlays y GBADS
+static int GFX_batteryRaw(int fallback) {
+	static uint32_t at = 0;
+	static int raw = -1;
+	uint32_t now = SDL_GetTicks();
+	if (!at || now-at>5000) {
+		at = now ? now : 1;
+		raw = -1;
+		FILE* f = fopen("/sys/class/power_supply/battery/capacity", "r");
+		if (f) {
+			int v;
+			if (fscanf(f, "%d", &v)==1) raw = v;
+			fclose(f);
+		}
+	}
+	return raw>=0 ? raw : fallback;
+}
+// porcentaje como numero dentro de un aro (sin "%"): verde cargando, blanco con bateria, rojo a partir de 20 o menos
+// el aro se dibuja por codigo (4x4 muestras por pixel, bordes suaves) y se guarda hasta que cambie el valor
+static void GFX_batteryRingColor(int pct, int charging, SDL_Color* c) {
+	if (charging) *c = (SDL_Color){52,199,89,255};
+	else if (pct<=20) *c = (SDL_Color){255,59,48,255};
+	else *c = (SDL_Color){255,255,255,255};
+}
+static SDL_Surface* GFX_batteryRingSurface(int D, int thick, int pct, SDL_Color col) {
+	SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, D, D, 32, SDL_PIXELFORMAT_ARGB8888);
+	if (!s) return NULL;
+	const float PI2 = 6.28318530718f;
+	const int N = 4;
+	float c0 = D/2.0f;
+	float Ro = D/2.0f;
+	float Ri = Ro - thick;
+	float Rm = (Ro+Ri)/2.0f;
+	float cap = thick/2.0f;
+	float a_end = PI2 * pct / 100.0f;
+	// centros de los extremos redondeados: arriba (inicio) y donde termina el arco
+	float sx = c0, sy = c0 - Rm;
+	float ex = c0 + Rm*sinf(a_end), ey = c0 - Rm*cosf(a_end);
+	SDL_Color track = {72,72,76,255};
+	uint32_t* px = (uint32_t*)s->pixels;
+	for (int y=0; y<D; y++) {
+		for (int x=0; x<D; x++) {
+			int n_arc = 0, n_track = 0;
+			for (int j=0; j<N; j++) {
+				for (int i=0; i<N; i++) {
+					float fx = x + (i+0.5f)/N;
+					float fy = y + (j+0.5f)/N;
+					float dx = fx-c0, dy = fy-c0;
+					float r = sqrtf(dx*dx+dy*dy);
+					int in_ring = r>=Ri && r<=Ro;
+					int arc = 0;
+					if (pct>0) {
+						if (in_ring) {
+							float th = atan2f(dx, -dy);
+							if (th<0) th += PI2;
+							if (th<=a_end) arc = 1;
+						}
+						if (!arc && pct<100) {
+							float d1x = fx-sx, d1y = fy-sy, d2x = fx-ex, d2y = fy-ey;
+							if (d1x*d1x+d1y*d1y<=cap*cap || d2x*d2x+d2y*d2y<=cap*cap) arc = 1;
+						}
+					}
+					if (arc) n_arc++;
+					else if (in_ring) n_track++;
+				}
+			}
+			int n = n_arc+n_track;
+			if (!n) { px[y*D+x] = 0; continue; }
+			int R = (col.r*n_arc + track.r*n_track)/n;
+			int G = (col.g*n_arc + track.g*n_track)/n;
+			int B = (col.b*n_arc + track.b*n_track)/n;
+			int A = n*255/(N*N);
+			px[y*D+x] = ((uint32_t)A<<24) | ((uint32_t)R<<16) | ((uint32_t)G<<8) | (uint32_t)B;
+		}
+	}
+	return s;
+}
+// tamano de fuente: el mayor (hasta FONT_TINY) con el que "100" cabe dentro del aro; el mismo para todos los numeros
+static TTF_Font* GFX_batteryRingFont(int inner) {
+	static TTF_Font* f = NULL;
+	static int tried = 0;
+	if (tried) return f;
+	tried = 1;
+	for (int sz=SCALE1(FONT_TINY); sz>=SCALE1(5); sz--) {
+		TTF_Font* t = TTF_OpenFont(FONT_PATH, sz);
+		if (!t) break;
+		int w=0, h=0;
+		TTF_SizeUTF8(t, "100", &w, &h);
+		if (w<=inner-SCALE1(1)) { f = t; break; }
+		TTF_CloseFont(t);
+	}
+	return f;
+}
+static void GFX_blitBatteryRing(SDL_Surface* dst, int x, int y, int pct, int charging) {
+	static SDL_Surface* ring = NULL;
+	static SDL_Surface* txt = NULL;
+	static int key = -1;
+	if (pct<0) pct = 0;
+	if (pct>100) pct = 100;
+	int D = SCALE1(PILL_SIZE-6);
+	int thick = SCALE1(2);
+	int k = pct*4 + (charging?1:0)*2 + (pct<=20?1:0);
+	if (!ring || key!=k) {
+		if (ring) SDL_FreeSurface(ring);
+		if (txt) SDL_FreeSurface(txt);
+		ring = txt = NULL;
+		SDL_Color col;
+		GFX_batteryRingColor(pct, charging, &col);
+		ring = GFX_batteryRingSurface(D, thick, pct, col);
+		TTF_Font* f = GFX_batteryRingFont(D-2*thick);
+		if (f) {
+			char buf[8];
+			snprintf(buf, sizeof(buf), "%i", pct);
+			txt = TTF_RenderUTF8_Blended(f, buf, COLOR_WHITE);
+		}
+		key = k;
+	}
+	if (ring) SDL_BlitSurface(ring, NULL, dst, &(SDL_Rect){x+(SCALE1(PILL_SIZE)-D)/2, y+(SCALE1(PILL_SIZE)-D)/2});
+	if (txt) SDL_BlitSurface(txt, NULL, dst, &(SDL_Rect){x+(SCALE1(PILL_SIZE)-txt->w)/2, y+(SCALE1(PILL_SIZE)-txt->h)/2});
+}
 void GFX_blitBattery(SDL_Surface* dst, SDL_Rect* dst_rect) {
 	// LOG_info("dst: %p\n", dst);
 	int x = 0;
@@ -563,6 +797,10 @@ void GFX_blitBattery(SDL_Surface* dst, SDL_Rect* dst_rect) {
 	if (dst_rect) {
 		x = dst_rect->x;
 		y = dst_rect->y;
+	}
+	if (GFX_batteryPercentOn()) {
+		GFX_blitBatteryRing(dst, x, y, GFX_batteryRaw(pwr.charge), pwr.is_charging);
+		return;
 	}
 	SDL_Rect rect = asset_rects[ASSET_BATTERY];
 	x += (SCALE1(PILL_SIZE) - (rect.w + FIXED_SCALE)) / 2;
@@ -575,7 +813,6 @@ void GFX_blitBattery(SDL_Surface* dst, SDL_Rect* dst_rect) {
 	else {
 		int percent = pwr.charge;
 		GFX_blitAsset(percent<=10?ASSET_BATTERY_LOW:ASSET_BATTERY, NULL, dst, &(SDL_Rect){x,y});
-		
 		rect = asset_rects[ASSET_BATTERY_FILL];
 		SDL_Rect clip = rect;
 		clip.w *= percent;
@@ -689,7 +926,117 @@ void GFX_blitMessage(TTF_Font* font, char* msg, SDL_Surface* dst, SDL_Rect* dst_
 	}
 }
 
+int GFX_clockOwn = 0; // minui dibuja su propio reloj; en minarch lo dibuja el grupo de hardware del menu
+
+#include <signal.h>
+// icono de estado junto al reloj: SSH / File Transfer (celda 1) o musica sonando (celda 5); File Transfer tiene prioridad
+static int gfx_st_idx = -1;
+static uint32_t gfx_st_chk = 0;
+static int GFX_statusIdx(void) {
+	uint32_t now = SDL_GetTicks();
+	if (gfx_st_chk && now - gfx_st_chk < 1000) return gfx_st_idx;
+	gfx_st_chk = now;
+	int idx = -1;
+	const char* pf[2] = { "/tmp/filesrv.pid", "/storage/.ssh-rgb30/sshd.pid" };
+	for (int i=0; i<2; i++) {
+		FILE* f = fopen(pf[i], "r");
+		int p = 0;
+		if (f) { if (fscanf(f, "%d", &p)!=1) p = 0; fclose(f); }
+		if (p>1 && kill(p, 0)==0) idx = 1;
+	}
+	if (idx<0 && access("/tmp/musicd.playing", F_OK)==0) idx = 5;
+	gfx_st_idx = idx;
+	return idx;
+}
+static void GFX_statusBlit(SDL_Surface* dst, int idx, int x, int y, int size) {
+	static SDL_Surface* sh = NULL; static int tried = 0;
+	static SDL_Rect box[8]; static int box_ok[8];
+	if (!tried) {
+		tried = 1;
+		char rp[256]; snprintf(rp, sizeof(rp), RES_PATH "/assets@%ix.png", SCALE1(1));
+		SDL_Surface* im = IMG_Load(rp);
+		if (im) { sh = SDL_ConvertSurfaceFormat(im, SDL_PIXELFORMAT_ARGB8888, 0); SDL_FreeSurface(im); }
+	}
+	if (!sh || idx<0 || idx>7) return;
+	SDL_Rect cell = { idx * size, SCALE1(96), size, size };
+	if (cell.x + size > sh->w || cell.y + size > sh->h) return;
+	if (!box_ok[idx]) {
+		int minx = size, miny = size, maxx = -1, maxy = -1;
+		for (int j=0; j<size; j++) for (int i=0; i<size; i++) {
+			Uint32 px = ((Uint32*)((Uint8*)sh->pixels + (cell.y + j) * sh->pitch))[cell.x + i];
+			if ((px >> 24) > 40) { if (i<minx) minx = i; if (i>maxx) maxx = i; if (j<miny) miny = j; if (j>maxy) maxy = j; }
+		}
+		if (maxx < 0) { box[idx] = (SDL_Rect){ 0, 0, size, size }; }
+		else box[idx] = (SDL_Rect){ minx, miny, maxx - minx + 1, maxy - miny + 1 };
+		box_ok[idx] = 1;
+	}
+	SDL_Rect src = { cell.x + box[idx].x, cell.y + box[idx].y, box[idx].w, box[idx].h };
+	SDL_BlitSurface(sh, &src, dst, &(SDL_Rect){ x + (size - src.w) / 2, y + (size - src.h) / 2 });
+}
+
+static void GFX_blitClock(SDL_Surface* dst) {
+	char tzs[96] = {0};
+	char fmt[16] = {0};
+	FILE* f = fopen(SHARED_USERDATA_PATH "/timezone_tz", "r");
+	if (f) {
+		if (fgets(tzs, sizeof(tzs), f)) tzs[strcspn(tzs, "\r\n")] = '\0';
+		fclose(f);
+	}
+	f = fopen(SHARED_USERDATA_PATH "/clock_format", "r");
+	if (f) {
+		if (fgets(fmt, sizeof(fmt), f)) {}
+		fclose(f);
+	}
+	int is24 = atoi(fmt)!=12;
+	int pico = access(SHARED_USERDATA_PATH "/pico_mode", F_OK)==0;
+	int ra_mode = access(SHARED_USERDATA_PATH "/hc_mode", F_OK)==0;
+
+	// la zona se aplica solo un instante para no alterar la hora que ven los emuladores
+	char saved[128] = {0};
+	char* old = getenv("TZ");
+	int had = old!=NULL;
+	if (had) snprintf(saved, sizeof(saved), "%s", old);
+	if (tzs[0]) setenv("TZ", tzs, 1); else unsetenv("TZ");
+	tzset();
+	time_t t = time(NULL);
+	struct tm tmv;
+	struct tm* tm = localtime_r(&t, &tmv);
+	char buf[32] = {0};
+	if (tm) {
+		if (is24) strftime(buf, sizeof(buf), "%H:%M", tm);
+		else {
+			strftime(buf, sizeof(buf), "%I:%M %p", tm);
+			if (buf[0]=='0') memmove(buf, buf+1, strlen(buf));
+		}
+	}
+	if (had) setenv("TZ", saved, 1); else unsetenv("TZ");
+	tzset();
+	if (!buf[0]) return;
+
+	SDL_Surface* text = TTF_RenderUTF8_Blended(font.large, buf, COLOR_WHITE);
+	if (!text) return;
+	int iw = SCALE1(16);
+	int gap = SCALE1(6);
+	int pad = SCALE1(BUTTON_PADDING);
+	int sti = GFX_statusIdx();
+	int pw = pad * 2 + iw + gap + text->w + (sti>=0 ? gap + iw : 0);
+	int x = (dst->w - pw) / 2;
+	int y = SCALE1(5);
+	GFX_blitPill(gfx.mode==MODE_MAIN ? ASSET_DARK_GRAY_PILL : ASSET_BLACK_PILL, dst, &(SDL_Rect){x, y, pw, SCALE1(PILL_SIZE)});
+	if (ra_mode) { // logo de RetroAchievements de la hoja de recursos (fila y=96, celda 4)
+		static SDL_Surface* rash = NULL; static int rash_t = 0;
+		if (!rash_t) { rash_t = 1; char rp[256]; snprintf(rp, sizeof(rp), RES_PATH "/assets@%ix.png", SCALE1(1)); rash = IMG_Load(rp); }
+		SDL_Rect rs = { 4 * iw, SCALE1(96), iw, iw };
+		if (rash && rs.x + iw <= rash->w && rs.y + iw <= rash->h) SDL_BlitSurface(rash, &rs, dst, &(SDL_Rect){x + pad, y + (SCALE1(PILL_SIZE) - iw) / 2});
+	}
+	else GFX_blitAsset(pico ? ASSET_MODE_PICO : ASSET_MODE_MINUI, NULL, dst, &(SDL_Rect){x + pad, y + (SCALE1(PILL_SIZE) - iw) / 2});
+	SDL_BlitSurface(text, NULL, dst, &(SDL_Rect){x + pad + iw + gap, y + SCALE1(4)});
+	if (sti>=0) GFX_statusBlit(dst, sti, x + pad + iw + gap + text->w + gap, y + (SCALE1(PILL_SIZE) - iw) / 2, iw);
+	SDL_FreeSurface(text);
+}
+
 int GFX_blitHardwareGroup(SDL_Surface* dst, int show_setting) {
+	if (!GFX_clockOwn) GFX_blitClock(dst);
 	int ox;
 	int oy;
 	int ow = 0;
@@ -746,7 +1093,9 @@ int GFX_blitHardwareGroup(SDL_Surface* dst, int show_setting) {
 	}
 	else {
 		// TODO: handle wifi
-		int show_wifi = PLAT_isOnline(); // NOOOOO! not every frame!
+		int net_state = PLAT_isOnline(); // bit0=wifi, bit1=bluetooth
+		int show_wifi = net_state!=0;
+		int net_asset = (net_state==3) ? ASSET_WIFI_BLUETOOTH : (net_state==2 ? ASSET_BLUETOOTH : ASSET_WIFI);
 
 		int ww = SCALE1(PILL_SIZE-3);
 		ow = SCALE1(PILL_SIZE);
@@ -761,13 +1110,13 @@ int GFX_blitHardwareGroup(SDL_Surface* dst, int show_setting) {
 			SCALE1(PILL_SIZE)
 		});
 		if (show_wifi) {
-			SDL_Rect rect = asset_rects[ASSET_WIFI];
+			SDL_Rect rect = asset_rects[net_asset];
 			int x = ox;
 			int y = oy;
 			x += (SCALE1(PILL_SIZE) - rect.w) / 2;
 			y += (SCALE1(PILL_SIZE) - rect.h) / 2;
 			
-			GFX_blitAsset(ASSET_WIFI, NULL, dst, &(SDL_Rect){x,y});
+			GFX_blitAsset(net_asset, NULL, dst, &(SDL_Rect){x,y});
 			ox += ww;
 		}
 		GFX_blitBattery(dst, &(SDL_Rect){ox,oy});
@@ -778,11 +1127,11 @@ int GFX_blitHardwareGroup(SDL_Surface* dst, int show_setting) {
 void GFX_blitHardwareHints(SDL_Surface* dst, int show_setting) {
 	if (BTN_MOD_VOLUME==BTN_SELECT && BTN_MOD_BRIGHTNESS==BTN_START) {
 		if (show_setting==1) GFX_blitButtonGroup((char*[]){ "SELECT","VOLUME",  NULL }, 0, dst, 0);
-		else GFX_blitButtonGroup((char*[]){ "START","BRIGHTNESS",  NULL }, 0, dst, 0);
+		else GFX_blitButtonGroup((char*[]){ "START","LIGHT",  NULL }, 0, dst, 0);
 	}
 	else {
-		if (show_setting==1) GFX_blitButtonGroup((char*[]){ BRIGHTNESS_BUTTON_LABEL,"BRIGHTNESS",  NULL }, 0, dst, 0);
-		else GFX_blitButtonGroup((char*[]){ "MENU","BRIGHTNESS",  NULL }, 0, dst, 0);
+		if (show_setting==1) GFX_blitButtonGroup((char*[]){ BRIGHTNESS_BUTTON_LABEL,"LIGHT",  NULL }, 0, dst, 0);
+		else GFX_blitButtonGroup((char*[]){ "MENU","LIGHT",  NULL }, 0, dst, 0);
 	}
 	
 }
@@ -942,7 +1291,7 @@ static struct SND_Context {
 	
 	SND_Resampler resample;
 } snd = {0};
-static void SND_audioCallback(void* userdata, uint8_t* stream, int len) { // plat_sound_callback
+static void SND_audioCallbackRaw(void* userdata, uint8_t* stream, int len) { // plat_sound_callback
 	
 	// return (void)memset(stream,0,len); // TODO: tmp, silent
 	
@@ -976,6 +1325,22 @@ static void SND_audioCallback(void* userdata, uint8_t* stream, int len) { // pla
 		*out++ = (void*)in>(void*)stream ? *--in : 0;
 		len -= 1;
 	}
+}
+static void SND_audioCallback(void* userdata, uint8_t* stream, int len) {
+	SND_audioCallbackRaw(userdata, stream, len);
+	if (!snd_fade_on) return;
+	int16_t* p = (int16_t*)stream;
+	int frames = len / (int)(sizeof(int16_t) * 2);
+	int total = snd.sample_rate_out > 0 ? snd.sample_rate_out : 44100; // 1 segundo de muestras
+	int pos = snd_fade_pos;
+	for (int i=0; i<frames; i++) {
+		int g = pos >= total ? 32768 : (int)((int64_t)pos * 32768 / total);
+		p[i*2]   = (int16_t)((p[i*2]   * g) >> 15);
+		p[i*2+1] = (int16_t)((p[i*2+1] * g) >> 15);
+		if (pos < total) pos++;
+	}
+	snd_fade_pos = pos;
+	if (pos >= total) snd_fade_on = 0;
 }
 static void SND_resizeBuffer(void) { // plat_sound_resize_buffer
 	snd.frame_count = snd.buffer_seconds * snd.sample_rate_in / snd.frame_rate;
@@ -1453,6 +1818,7 @@ static void PWR_initOverlay(void) {
 	GFX_blitBattery(pwr.overlay, NULL);
 }
 
+#include "lowbat.h"
 static void PWR_updateBatteryStatus(void) {
 	PLAT_getBatteryStatus(&pwr.is_charging, &pwr.charge);
 	PLAT_enableOverlay(pwr.should_warn && pwr.charge<=PWR_LOW_CHARGE);
@@ -1531,6 +1897,11 @@ void PWR_update(int* _dirty, int* _show_setting, PWR_callback_t before_sleep, PW
 		checked_charge_at = now;
 	}
 	
+	if (lb_tick(1) == 2) { // 2 %: igual que mantener POWER 1 s (punto de guardado y apagado)
+		if (before_sleep) before_sleep();
+		PWR_powerOff();
+	}
+
 	if (PAD_justReleased(BTN_POWEROFF) || (power_pressed_at && now-power_pressed_at>=1000)) {
 		if (before_sleep) before_sleep();
 		PWR_powerOff();
@@ -1647,14 +2018,27 @@ static void PWR_enterSleep(void) {
 		PLAT_flip(gfx.screen, 0);
 	}
 	else {
-		SetRawVolume(MUTE_VOLUME_RAW);
+		if (access("/tmp/musicd.active", F_OK)!=0) SetRawVolume(MUTE_VOLUME_RAW); // musica activa: no se silencia
 		PLAT_enableBacklight(0);
 	}
-	system("killall -STOP keymon.elf");
+	if (access("/tmp/musicd.active", F_OK)!=0) system("killall -STOP keymon.elf");
 	
 	sync();
 }
+#include <signal.h>
+// con la pantalla apagada MinUI no refresca el estado de SSH/File Transfer: se consulta en vivo
+static int PWR_netUp(void) {
+	const char* pf[2] = { "/tmp/filesrv.pid", "/storage/.ssh-rgb30/sshd.pid" };
+	for (int i=0; i<2; i++) {
+		FILE* f = fopen(pf[i], "r");
+		int p = 0;
+		if (f) { if (fscanf(f, "%d", &p)!=1) p = 0; fclose(f); }
+		if (p>1 && kill(p, 0)==0) return 1;
+	}
+	return access("/tmp/musicd.scan", F_OK)==0;
+}
 static void PWR_exitSleep(void) {
+	if (access("/tmp/musicd.active", F_OK)==0) { FILE* mf = fopen("/tmp/musicd.woke", "w"); if (mf) fclose(mf); } // MinUI abre la Pantalla de bloqueo
 	system("killall -CONT keymon.elf");
 	if (GetHDMI()) {
 		// buh
@@ -1676,7 +2060,9 @@ static void PWR_waitForWake(void) {
 			break;
 		}
 		SDL_Delay(200);
-		if (pwr.can_poweroff && SDL_GetTicks()-sleep_ticks>=120000) { // increased to two minutes
+		if (lb_tick(0) == 2 && pwr.can_poweroff) PWR_powerOff(); // bateria al 2 % durmiendo
+		if (access("/tmp/musicd.playing", F_OK)==0) sleep_ticks = SDL_GetTicks(); // the two minutes count from when the music (or audiobook) stops
+		if (pwr.can_poweroff && !(pwr.keep_alive && PWR_netUp()) && access("/tmp/musicd.playing", F_OK)!=0 && SDL_GetTicks()-sleep_ticks>=120000) { // increased to two minutes
 			if (pwr.is_charging) sleep_ticks += 60000; // check again in a minute
 			else PWR_powerOff();
 		}
@@ -1684,15 +2070,26 @@ static void PWR_waitForWake(void) {
 	
 	return;
 }
+void (*PWR_wakeHook)(void) = NULL;
 void PWR_fauxSleep(void) {
+	int tr_music = access("/tmp/musicd.active", F_OK)==0; // con musica la Pantalla de bloqueo lleva su propio dibujo al despertar
+	int tr_ok = !GetHDMI();
+	if (tr_ok) { SDL_PauseAudio(1); GFX_transitionOut(); } // sin audio durante la animacion; la pantalla se oscurece al dormir, con o sin musica
 	GFX_clear(gfx.screen);
+	if (access("/tmp/musicd.active", F_OK)==0) { GFX_flip(gfx.screen); GFX_clear(gfx.screen); GFX_flip(gfx.screen); } // pantalla negra en ambos buffers
 	PAD_reset();
 	PWR_enterSleep();
 	PWR_waitForWake();
+	if (PWR_wakeHook && access("/tmp/musicd.active", F_OK)==0) PWR_wakeHook(); // dibuja con la luz apagada
+	if (tr_live_mode) SND_fadeIn(); // al despertar dentro de un juego el audio tambien sube gradualmente
+	if (tr_ok && (!tr_music || tr_live_mode)) GFX_transitionInRequest(); // el primer dibujo despues de despertar se revela
 	PWR_exitSleep();
 	PAD_reset();
 }
 
+void PWR_setKeepAlive(int on) {
+	pwr.keep_alive = on;
+}
 void PWR_disableAutosleep(void) {
 	pwr.can_autosleep = 0;
 }
@@ -1700,7 +2097,7 @@ void PWR_enableAutosleep(void) {
 	pwr.can_autosleep = 1;
 }
 int PWR_preventAutosleep(void) {
-	return pwr.is_charging || !pwr.can_autosleep || GetHDMI();
+	return pwr.is_charging || !pwr.can_autosleep || GetHDMI() || access("/tmp/musicd.scan", F_OK)==0;
 }
 
 // updated by PWR_updateBatteryStatus()

@@ -1,0 +1,107 @@
+diff --git a/src/burner/libretro/Makefile b/src/burner/libretro/Makefile
+old mode 100644
+new mode 100755
+index a4ac4b2..514c17d
+--- a/src/burner/libretro/Makefile
++++ b/src/burner/libretro/Makefile
+@@ -349,6 +349,21 @@ else ifeq ($(platform), classic_armv7_a7)
+ 	CFLAGS += $(PLATFORM_FLAGS)
+ 	CXXFLAGS += $(PLATFORM_FLAGS)
+ 
++# target platform rgb30 (Anbernic RGB30, RK3566 Cortex-A55, aarch64)
++else ifneq (,$(findstring rgb30,$(platform)))
++	TARGET := $(TARGET_NAME)_libretro.so
++	CC = $(CROSS_COMPILE)gcc
++	CXX = $(CROSS_COMPILE)g++
++	AR = $(CROSS_COMPILE)ar
++	fpic := -fPIC
++	SHARED := -shared -Wl,-no-undefined -Wl,--version-script=$(VERSION_SCRIPT)
++	PLATFORM_FLAGS := -O3 -Ofast -DNDEBUG=1 -fomit-frame-pointer -ffast-math -march=armv8.2-a+crc+simd -mtune=cortex-a55
++	USE_EXPERIMENTAL_FLAGS = 0
++	ENDIANNESS_DEFINES := -DLSB_FIRST
++	LDFLAGS += -static-libgcc -lpthread -lm
++	CFLAGS += $(PLATFORM_FLAGS)
++	CXXFLAGS += $(PLATFORM_FLAGS)
++
+ # (armv8 a35, hard point, neon based) ###
+ # Playstation Classic
+ else ifeq ($(platform), classic_armv8_a35)
+diff --git a/src/burner/libretro/libretro.cpp b/src/burner/libretro/libretro.cpp
+index 65d4e29..974759b 100644
+--- a/src/burner/libretro/libretro.cpp
++++ b/src/burner/libretro/libretro.cpp
+@@ -79,7 +79,7 @@ INT32 nAudSegLen = 0;
+ 
+ static UINT8* pVidImage              = NULL;
+ static bool bVidImageNeedRealloc     = false;
+-static bool bRotationDone            = false;
++static bool bRotationDone            = true;
+ static int16_t *pAudBuffer           = NULL;
+ static char text_missing_files[2048] = "";
+ 
+@@ -1565,8 +1565,46 @@ void retro_run()
+ 		// current frame will be corrupted, let's dupe instead
+ 		pBurnDraw = NULL;
+ 	}
++    // get flags
++    UINT32 flags = BurnDrvGetFlags();
++
++    if (pBurnDraw && flags & BDF_ORIENTATION_VERTICAL) {
++        int y=0;
++
++        UINT8 *pTMP = (UINT8*)malloc(nGameWidth * nGameHeight * nBurnBpp);
++        memcpy(pTMP, pBurnDraw, nGameWidth * nGameHeight * nBurnBpp);
++
++        int newGameWidth = nGameHeight;
++        int newGameHeight = nGameWidth;
++        int newBurnPitch = newGameWidth * nBurnBpp;
++
++		if ((BurnDrvGetFlags() & BDF_ORIENTATION_VERTICAL))
++        while (y < newGameHeight) {
++            int x = 0;
++
++		    if ( flags & BDF_ORIENTATION_FLIPPED ) {
++                while (x < newGameWidth)
++                {
++                    for (int i = 0; i < nBurnBpp; i++)
++                        pBurnDraw[x * nBurnBpp + y * newBurnPitch + i] = pTMP[(nGameHeight - x - 1) * nBurnPitch + y * nBurnBpp + i];
++                    x++;
++                }
++            } else {
++                while (x < newGameWidth)
++                {
++                    for (int i = 0; i < nBurnBpp; i++)
++                        pBurnDraw[x * nBurnBpp + y * newBurnPitch + i] = pTMP[x * nBurnPitch + (nGameWidth - y - 1) * nBurnBpp + i];
++                    x++;
++                }
++            }
++            y++;
++        }
++        free(pTMP);
++	    video_cb(pBurnDraw, newGameWidth, newGameHeight, newBurnPitch);
++    } else {
++	    video_cb(pBurnDraw, nGameWidth, nGameHeight, nBurnPitch);
++    }
+ 
+-	video_cb(pBurnDraw, nGameWidth, nGameHeight, nBurnPitch);
+ 
+ 	bool updated = false;
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+@@ -1582,7 +1620,7 @@ void retro_run()
+ 		// change orientation/geometry if vertical mode was toggled on/off
+ 		if (old_nVerticalMode != nVerticalMode)
+ 		{
+-			SetRotation();
++			//SetRotation();
+ 			struct retro_system_av_info av_info;
+ 			retro_get_system_av_info(&av_info);
+ 			environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
+@@ -2203,7 +2241,7 @@ static bool retro_load_game_common()
+ 
+ 		// Initializing display, autorotate if needed
+ 		BurnDrvGetFullSize(&nGameWidth, &nGameHeight);
+-		SetRotation();
++		//SetRotation();
+ 		SetColorDepth();
+ 
+ 		VideoBufferInit();

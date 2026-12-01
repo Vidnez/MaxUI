@@ -12,18 +12,34 @@
 #include <errno.h>
 #include <zlib.h>
 #include <pthread.h>
+#include <math.h>
 
 #include "libretro.h"
 #include "defines.h"
 #include "api.h"
 #include "utils.h"
+extern void GFX_transitionInRequest(void); // api.c
+extern void GFX_transitionLive(int on);
+extern void SND_fadeIn(void);
+extern void GFX_transitionOut(void);
 #include "scaler.h"
+#include "ra.h"
+#define NAV_ACTIVE_DEFAULT 0
+#include "navsound.h"
+#include "cheatfiles.h"
+
+#include <dirent.h>
+#include <strings.h>
+#include <dirent.h>
+#include <strings.h>
+#include <ctype.h>
 
 ///////////////////////////////////////
 
 static SDL_Surface* screen;
 static int quit = 0;
 static int show_menu = 0;
+static int guide_pending = 0; // "Show Guide" shortcut: open the menu machinery, but go straight to the guide
 static int simple_mode = 0;
 static int thread_video = 0;
 static int was_threaded = 0;
@@ -32,6 +48,10 @@ static int should_run_core = 1; // used by threaded video
 static pthread_t		core_pt;
 static pthread_mutex_t	core_mx;
 static pthread_cond_t	core_rq; // not sure this is required
+static int core_frame_ready = 0; // hay un cuadro nuevo en backbuffer (protegido por core_mx)
+static int core_running = 0;     // el hilo del core esta dentro de core.run() (protegido por core_mx)
+static unsigned core_runs = 0;   // cuadros (core.run) terminados por el hilo del core, con o sin video nuevo
+static unsigned core_seen = 0;   // los que el hilo principal ya presento
 static SDL_Surface*	backbuffer = NULL;
 static void* coreThread(void *arg);
 
@@ -62,6 +82,79 @@ static int DEVICE_HEIGHT = 0; // FIXED_HEIGHT;
 static int DEVICE_PITCH = 0; // FIXED_PITCH;
 
 GFX_Renderer renderer;
+
+void PLAT_showNotice(SDL_Surface* surface, int frames); // implementada en platform.c
+void PLAT_showToast(SDL_Surface* surface, int frames); // implementada en platform.c
+int PLAT_toastActive(void);
+
+static int state_loaded_at_boot = 0;
+
+void PLAT_showHud(SDL_Surface* surface, int frames); // platform.c
+void PLAT_hudRefresh(int frames);
+void GFX_blitPillTint(SDL_Surface* dst, SDL_Rect* dst_rect, int cr, int cg, int cb); // api.c
+
+// volume / brightness bar over the game (top right), as in the menus: the same icon and bar, drawn into a
+// transparent surface that platform.c puts over the picture for a moment
+#define HUD_FRAMES 45 // ~0.75 s at 60 fps
+static void Hud_game(int show_setting) {
+	static int last_setting = 0, last_value = -1;
+	if (!show_setting || GetHDMI()) return;
+	int value = show_setting==1 ? GetBrightness() : GetVolume();
+	if (show_setting==last_setting && value==last_value) { PLAT_hudRefresh(HUD_FRAMES); return; }
+	last_setting = show_setting;
+	last_value = value;
+
+	int min = show_setting==1 ? BRIGHTNESS_MIN : VOLUME_MIN;
+	int max = show_setting==1 ? BRIGHTNESS_MAX : VOLUME_MAX;
+	int ow = SCALE1(PILL_SIZE + SETTINGS_WIDTH + 10 + 4);
+	int h = SCALE1(PILL_SIZE);
+	SDL_Surface* s = SDL_CreateRGBSurface(0, ow, h, 32, 0x00ff0000,0x0000ff00,0x000000ff,0xff000000);
+	if (!s) return;
+	SDL_FillRect(s, NULL, 0); // all transparent
+	GFX_blitPillTint(s, &(SDL_Rect){0, 0, ow, h}, 0, 0, 0);
+
+	int asset = show_setting==1 ? ASSET_BRIGHTNESS : (value>0 ? ASSET_VOLUME : ASSET_VOLUME_MUTE);
+	GFX_blitAsset(asset, NULL, s, &(SDL_Rect){show_setting==1 ? SCALE1(6) : SCALE1(8), show_setting==1 ? SCALE1(5) : SCALE1(7)});
+
+	int bx = SCALE1(PILL_SIZE);
+	int by = SCALE1((PILL_SIZE - SETTINGS_SIZE) / 2);
+	GFX_blitPillTint(s, &(SDL_Rect){bx, by, SCALE1(SETTINGS_WIDTH), SCALE1(SETTINGS_SIZE)}, TRIAD_DARK_GRAY);
+	float percent = max>min ? (float)(value - min) / (max - min) : 0;
+	if (percent>1) percent = 1;
+	if (show_setting==1 || value>0) {
+		GFX_blitPillTint(s, &(SDL_Rect){bx, by, SCALE1(SETTINGS_WIDTH) * percent, SCALE1(SETTINGS_SIZE)}, 255, 255, 255);
+	}
+	PLAT_showHud(s, HUD_FRAMES);
+	SDL_FreeSurface(s);
+}
+
+// píldora negra con texto blanco, dibujada por encima del juego unos segundos
+static void Notice_show(const char* text) {
+	SDL_Surface* label = TTF_RenderUTF8_Blended(font.small, text, COLOR_BLACK);   // mismo tamaño que las listas de cheats
+	if (!label) return;
+
+	int r = SCALE1(PILL_SIZE) / 2;                 // radio de las puntas
+	int h = SCALE1(PILL_SIZE);
+	int w = label->w + SCALE1(BUTTON_PADDING*2);
+	if (w < r*2 + 1) w = r*2 + 1;
+
+	SDL_Surface* s = SDL_CreateRGBSurface(0, w, h, 32, 0x00ff0000,0x0000ff00,0x000000ff,0xff000000);
+	if (s) {
+		SDL_FillRect(s, NULL, 0); // todo transparente
+		GFX_blitPill(ASSET_WHITE_PILL, s, &(SDL_Rect){0,0,w,h});
+
+		// el centro de la píldora sale con alfa 0 en una superficie ARGB: se rellena a mano
+		SDL_FillRect(s, &(SDL_Rect){r, 0, w - r*2, h}, SDL_MapRGBA(s->format, 255,255,255,255));
+
+		SDL_BlitSurface(label, NULL, s, &(SDL_Rect){
+			(w - label->w) / 2,
+			(h - label->h) / 2
+		});
+		PLAT_showNotice(s, 180); // ~3 s de juego a 60 fps
+		SDL_FreeSurface(s);
+	}
+	SDL_FreeSurface(label);
+}
 
 ///////////////////////////////////////
 
@@ -102,6 +195,8 @@ static struct Core {
 	unsigned (*get_region)(void);
 	void *(*get_memory_data)(unsigned id);
 	size_t (*get_memory_size)(unsigned id);
+	void (*cheat_reset)(void);                                          // NUEVO
+	void (*cheat_set)(unsigned index, bool enabled, const char *code);  // NUEVO
 	
 	// retro_audio_buffer_status_callback_t audio_buffer_status;
 } core;
@@ -377,6 +472,7 @@ static void Game_changeDisc(char* path) {
 	game_info.size = game.size;
 	
 	disk_control_ext.replace_image_index(0, &game_info);
+	RA_changeDisc(game.path, game.data, game.size);
 	putFile(CHANGE_DISC_PATH, path); // MinUI still needs to know this to update recents.txt
 }
 
@@ -574,10 +670,24 @@ static void State_autosave(void) {
 }
 static void State_resume(void) {
 	if (!exists(RESUME_SLOT_PATH)) return;
-	
-	int last_state_slot = state_slot;
-	state_slot = getInt(RESUME_SLOT_PATH);
+
+	int requested = getInt(RESUME_SLOT_PATH);
 	unlink(RESUME_SLOT_PATH);
+
+	int explicit_slot = exists("/tmp/resume_explicit");
+	if (explicit_slot) unlink("/tmp/resume_explicit");
+
+	int last_state_slot = state_slot;
+
+	char path[MAX_PATH];
+	state_slot = AUTO_RESUME_SLOT;
+	State_getPath(path);
+	if (explicit_slot || !exists(path)) state_slot = requested;
+
+	char found[MAX_PATH];
+	State_getPath(found);
+	if (exists(found)) state_loaded_at_boot = 1;
+
 	State_read();
 	state_slot = last_state_slot;
 }
@@ -656,7 +766,6 @@ enum {
 	FE_OPT_EFFECT,
 	FE_OPT_SHARPNESS,
 	FE_OPT_TEARING,
-	FE_OPT_OVERCLOCK,
 	FE_OPT_THREAD,
 	FE_OPT_DEBUG,
 	FE_OPT_MAXFF,
@@ -672,6 +781,7 @@ enum {
 	SHORTCUT_CYCLE_EFFECT,
 	SHORTCUT_TOGGLE_FF,
 	SHORTCUT_HOLD_FF,
+	SHORTCUT_SHOW_GUIDE,
 	SHORTCUT_COUNT,
 };
 
@@ -878,16 +988,6 @@ static struct Config {
 				.values = tearing_labels,
 				.labels = tearing_labels,
 			},
-			[FE_OPT_OVERCLOCK] = {
-				.key	= "minarch_cpu_speed",
-				.name	= "CPU Speed",
-				.desc	= "Over- or underclock the CPU to prioritize\npure performance or power savings.",
-				.default_value = 1,
-				.value = 1,
-				.count = 3,
-				.values = overclock_labels,
-				.labels = overclock_labels,
-			},
 			[FE_OPT_THREAD] = {
 				.key	= "minarch_thread_video",
 				.name	= "Prioritize Audio",
@@ -911,7 +1011,7 @@ static struct Config {
 			[FE_OPT_MAXFF] = {
 				.key	= "minarch_max_ff_speed",
 				.name	= "Max FF Speed",
-				.desc	= "Fast forward will not exceed the\nselected speed (but may be less\ndepending on game and emulator).",
+				.desc     = "Fast forward will not exceed the\nselected speed (but may be less\ndepending on game and emulator).",
 				.default_value = 3, // 4x
 				.value = 3, // 4x
 				.count = 8,
@@ -921,6 +1021,8 @@ static struct Config {
 			[FE_OPT_COUNT] = {NULL}
 		}
 	},
+
+	
 	.core = { // (OptionList)
 		.count = 0,
 		.options = (Option[]){
@@ -937,6 +1039,7 @@ static struct Config {
 		[SHORTCUT_CYCLE_EFFECT]			= {"Cycle Effect",		-1, BTN_ID_NONE, 0},
 		[SHORTCUT_TOGGLE_FF]			= {"Toggle FF",			-1, BTN_ID_NONE, 0},
 		[SHORTCUT_HOLD_FF]				= {"Hold FF",			-1, BTN_ID_NONE, 0},
+		[SHORTCUT_SHOW_GUIDE]			= {"Show Guide",		-1, BTN_ID_NONE, 0},
 		{NULL}
 	},
 };
@@ -961,12 +1064,12 @@ static int Config_getValue(char* cfg, const char* key, char* out_value, int* loc
 }
 
 static void setOverclock(int i) {
-	overclock = i;
-	switch (i) {
-		case 0: PWR_setCPUSpeed(CPU_SPEED_POWERSAVE); break;
-		case 1: PWR_setCPUSpeed(CPU_SPEED_NORMAL); break;
-		case 2: PWR_setCPUSpeed(CPU_SPEED_PERFORMANCE); break;
-	}
+//	overclock = i;
+//	switch (i) {
+//		case 0: PWR_setCPUSpeed(CPU_SPEED_POWERSAVE); break;
+//		case 1: PWR_setCPUSpeed(CPU_SPEED_NORMAL); break;
+//		case 2: PWR_setCPUSpeed(CPU_SPEED_PERFORMANCE); break;
+//	}
 }
 static int toggle_thread = 0;
 static void Config_syncFrontend(char* key, int value) {
@@ -1004,10 +1107,10 @@ static void Config_syncFrontend(char* key, int value) {
 		toggle_thread = old_value!=value;
 		i = FE_OPT_THREAD;
 	}
-	else if (exactMatch(key,config.frontend.options[FE_OPT_OVERCLOCK].key)) {
-		overclock = value;
-		i = FE_OPT_OVERCLOCK;
-	}
+//	else if (exactMatch(key,config.frontend.options[FE_OPT_OVERCLOCK].key)) {
+//		overclock = value;
+//		i = FE_OPT_OVERCLOCK;
+//	}
 	else if (exactMatch(key,config.frontend.options[FE_OPT_DEBUG].key)) {
 		show_debug = value;
 		i = FE_OPT_DEBUG;
@@ -1629,10 +1732,16 @@ static void OptionList_setOptionValue(OptionList* list, const char* key, const c
 ///////////////////////////////
 
 static void Menu_beforeSleep(void);
+static void Cheats_tick(void);
+static void Cheats_guardArm(void);
+static void Cheats_guardRemove(void);
 static void Menu_afterSleep(void);
 
 static void Menu_saveState(void);
+static void Menu_saveSlot(void);
 static void Menu_loadState(void);
+
+static void Menu_autosave(void);
 
 static int setFastForward(int enable) {
 	if (!fast_forward && enable && thread_video) {
@@ -1656,6 +1765,8 @@ static void input_poll_callback(void) {
 
 	int show_setting = 0;
 	PWR_update(NULL, &show_setting, Menu_beforeSleep, Menu_afterSleep);
+	// the bar appears only when a volume key is pressed (with L3 held: brightness), never from just holding L3
+	Hud_game((PAD_justRepeated(BTN_MOD_PLUS) || PAD_justRepeated(BTN_MOD_MINUS)) ? (PAD_isPressed(BTN_MOD_BRIGHTNESS) ? 1 : 2) : 0);
 
 	// I _think_ this can stay as is...
 	if (PAD_justPressed(BTN_MENU)) {
@@ -1709,10 +1820,11 @@ static void input_poll_callback(void) {
 				switch (i) {
 					case SHORTCUT_SAVE_STATE: Menu_saveState(); break;
 					case SHORTCUT_LOAD_STATE: Menu_loadState(); break;
-					case SHORTCUT_RESET_GAME: core.reset(); break;
+					case SHORTCUT_RESET_GAME: core.reset(); RA_reset(); Notice_show("Game reset"); break;
 					case SHORTCUT_SAVE_QUIT:
-						Menu_saveState();
-						quit = 1;
+						GFX_transitionOut();
+						Menu_autosave();
+  						quit = 1;
 						break;
 					case SHORTCUT_CYCLE_SCALE:
 						screen_scaling += 1;
@@ -1720,6 +1832,7 @@ static void input_poll_callback(void) {
 						if (screen_scaling>=count) screen_scaling -= count;
 						Config_syncFrontend(config.frontend.options[FE_OPT_SCALING].key, screen_scaling);
 						break;
+					case SHORTCUT_SHOW_GUIDE: guide_pending = 1; break;
 					case SHORTCUT_CYCLE_EFFECT:
 						screen_effect += 1;
 						if (screen_effect>=EFFECT_COUNT) screen_effect -= EFFECT_COUNT;
@@ -1733,7 +1846,7 @@ static void input_poll_callback(void) {
 		}
 	}
 	
-	if (!ignore_menu && PAD_justReleased(BTN_MENU)) {
+	if (guide_pending || (!ignore_menu && PAD_justReleased(BTN_MENU))) {
 		show_menu = 1;
 		
 		if (thread_video) {
@@ -2007,7 +2120,10 @@ static bool environment_callback(unsigned cmd, void *data) { // copied from pico
 		return false; // TODO: tmp
 		break;
 	}
-	// RETRO_ENVIRONMENT_SET_MEMORY_MAPS (36 | RETRO_ENVIRONMENT_EXPERIMENTAL)
+	case (36 | RETRO_ENVIRONMENT_EXPERIMENTAL): { /* RETRO_ENVIRONMENT_SET_MEMORY_MAPS */
+		RA_setMemoryMap((const struct retro_memory_map*)data);
+		return true;
+	}
 	// RETRO_ENVIRONMENT_GET_LANGUAGE 39
 	case RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER: { /* (40 | RETRO_ENVIRONMENT_EXPERIMENTAL) */
 		// puts("RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER");
@@ -2864,6 +2980,7 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
 		
 		memcpy(backbuffer->pixels, data, backbuffer->h*backbuffer->pitch);
 		
+		core_frame_ready = 1;
 		pthread_cond_signal(&core_rq);
 		pthread_mutex_unlock(&core_mx);
 	}
@@ -2872,13 +2989,175 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
 ///////////////////////////////
 
 // NOTE: sound must be disabled for fast forward to work...
+static struct {
+	SND_Frame* frames;
+	volatile size_t count;
+	volatile size_t pos;
+	volatile int playing;
+} sfx;
+
+// sonidos de RetroAchievements (carpeta ra del userdata, junto al de los logros)
+enum { SFX_ACHIEVEMENT = 0, SFX_COMPLETE, SFX_MASTERED, SFX_COUNT };
+static const char* sfx_files[SFX_COUNT] = { "achievement.wav", "game_completed.wav", "game_mastered.wav" };
+static struct { SND_Frame* frames; size_t count; int tried; } sfx_cache[SFX_COUNT];
+
+static uint32_t Sfx_le(const uint8_t* p, int bytes) {
+	uint32_t v = 0;
+	for (int i=0; i<bytes; i++) v |= (uint32_t)p[i] << (8*i);
+	return v;
+}
+
+static void Sfx_load(int idx) {
+	sfx_cache[idx].tried = 1;
+	char sfx_path[MAX_PATH];
+	snprintf(sfx_path, sizeof(sfx_path), RES_PATH "/%s", sfx_files[idx]);
+	FILE* f = fopen(sfx_path, "rb");
+	if (!f) return;
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (sz < 44 || sz > 8*1024*1024) {
+		fclose(f);
+		return;
+	}
+	uint8_t* buf = malloc(sz);
+	if (!buf || fread(buf, 1, sz, f) != (size_t)sz) {
+		if (buf) free(buf);
+		fclose(f);
+		return;
+	}
+	fclose(f);
+	if (memcmp(buf, "RIFF", 4) || memcmp(buf+8, "WAVE", 4)) {
+		free(buf);
+		return;
+	}
+
+	int fmt = 0, channels = 0, bits = 0;
+	uint32_t rate = 0, dlen = 0;
+	const uint8_t* data = NULL;
+	long p = 12;
+	while (p + 8 <= sz) {
+		uint32_t len = Sfx_le(buf + p + 4, 4);
+		if (!memcmp(buf + p, "fmt ", 4) && p + 8 + 16 <= sz) {
+			fmt = Sfx_le(buf + p + 8, 2);
+			channels = Sfx_le(buf + p + 10, 2);
+			rate = Sfx_le(buf + p + 12, 4);
+			bits = Sfx_le(buf + p + 22, 2);
+		}
+		else if (!memcmp(buf + p, "data", 4)) {
+			data = buf + p + 8;
+			dlen = len;
+			if ((long)(p + 8 + dlen) > sz) dlen = sz - p - 8;
+			break;
+		}
+		p += 8 + len + (len & 1);
+	}
+	if (fmt != 1 || bits != 16 || (channels != 1 && channels != 2) || !rate || !data) {
+		free(buf);
+		return;
+	}
+
+	size_t in_frames = dlen / (2 * channels);
+	double out_rate = core.sample_rate > 0 ? core.sample_rate : 44100;
+	size_t out_count = (size_t)((double)in_frames * out_rate / rate);
+	if (out_count > (size_t)(out_rate * 10)) out_count = (size_t)(out_rate * 10);
+	if (in_frames < 2 || out_count == 0) {
+		free(buf);
+		return;
+	}
+	SND_Frame* out = malloc(out_count * sizeof(SND_Frame));
+	if (!out) {
+		free(buf);
+		return;
+	}
+	for (size_t i=0; i<out_count; i++) {
+		double src = (double)i * rate / out_rate;
+		size_t i0 = (size_t)src;
+		double frac = src - i0;
+		size_t i1 = i0 + 1;
+		if (i0 >= in_frames) i0 = in_frames - 1;
+		if (i1 >= in_frames) i1 = in_frames - 1;
+		int16_t l0 = (int16_t)Sfx_le(data + i0*2*channels, 2);
+		int16_t l1 = (int16_t)Sfx_le(data + i1*2*channels, 2);
+		int16_t r0 = channels == 2 ? (int16_t)Sfx_le(data + i0*4 + 2, 2) : l0;
+		int16_t r1 = channels == 2 ? (int16_t)Sfx_le(data + i1*4 + 2, 2) : l1;
+		out[i].left = (int16_t)(l0 + (l1 - l0) * frac);
+		out[i].right = (int16_t)(r0 + (r1 - r0) * frac);
+	}
+	free(buf);
+	sfx_cache[idx].frames = out;
+	sfx_cache[idx].count = out_count;
+}
+
+static void Sfx_play(int idx) {
+	if (idx < 0 || idx >= SFX_COUNT) return;
+	if (!sfx_cache[idx].tried) Sfx_load(idx);
+	if (!sfx_cache[idx].count) return;
+	sfx.playing = 0; // el hilo de audio deja de leer antes de cambiar de sonido
+	sfx.count = 0;
+	sfx.frames = sfx_cache[idx].frames;
+	sfx.pos = 0;
+	sfx.count = sfx_cache[idx].count;
+	sfx.playing = 1;
+}
+
+static void Sfx_mix(SND_Frame* dst, size_t frames) {
+	size_t pos = sfx.pos;
+	for (size_t i=0; i<frames && pos<sfx.count; i++, pos++) {
+		int l = dst[i].left + sfx.frames[pos].left;
+		int r = dst[i].right + sfx.frames[pos].right;
+		if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+		if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+		dst[i].left = (int16_t)l;
+		dst[i].right = (int16_t)r;
+	}
+	sfx.pos = pos;
+	if (pos >= sfx.count) sfx.playing = 0;
+}
+
+// con musica sonando el juego baja a ~43% (reparto 70% musica / 30% juego); en pausa o sin musica, volumen normal
+static int duck_cur = 256, duck_target = 256;
+static uint32_t duck_chk = 0;
+static void Duck_poll(void) {
+	uint32_t t = SDL_GetTicks();
+	if (t - duck_chk < 250) return;
+	duck_chk = t;
+	duck_target = access("/tmp/musicd.playing", F_OK)==0 ? 110 : 256;
+}
+static void Duck_process(SND_Frame* b, size_t n) {
+	if (duck_cur==256 && duck_target==256) return;
+	for (size_t i=0; i<n; i++) {
+		if (duck_cur!=duck_target && (i&7)==0) duck_cur += duck_cur<duck_target ? 1 : -1;
+		b[i].left = (int16_t)((b[i].left * duck_cur) >> 8);
+		b[i].right = (int16_t)((b[i].right * duck_cur) >> 8);
+	}
+}
+
 static void audio_sample_callback(int16_t left, int16_t right) {
-	if (!fast_forward) SND_batchSamples(&(const SND_Frame){left,right}, 1);
+	if (fast_forward) return;
+	SND_Frame f = {left, right};
+	Duck_poll();
+	Duck_process(&f, 1);
+	if (sfx.playing) Sfx_mix(&f, 1);
+	SND_batchSamples(&f, 1);
 }
 static size_t audio_sample_batch_callback(const int16_t *data, size_t frames) { 
-	if (!fast_forward) return SND_batchSamples((const SND_Frame*)data, frames);
-	else return frames;
-	// return frames;
+	if (fast_forward) return frames;
+	Duck_poll();
+	if (!sfx.playing && duck_cur==256 && duck_target==256) return SND_batchSamples((const SND_Frame*)data, frames);
+
+	static SND_Frame mixbuf[4096];
+	size_t done = 0;
+	while (done < frames) {
+		size_t n = MIN(frames - done, (size_t)4096);
+		memcpy(mixbuf, (const SND_Frame*)data + done, n * sizeof(SND_Frame));
+		Duck_process(mixbuf, n);
+		if (sfx.playing) Sfx_mix(mixbuf, n);
+		size_t c = SND_batchSamples(mixbuf, n);
+		done += c;
+		if (c < n) break;
+	}
+	return done;
 };
 
 ///////////////////////////////////////
@@ -2888,6 +3167,9 @@ void Core_getName(char* in_name, char* out_name) {
 	char* tmp = strrchr(out_name, '_');
 	tmp[0] = '\0';
 }
+static void* core_getMemoryData(unsigned id) { return core.get_memory_data ? core.get_memory_data(id) : NULL; }
+static size_t core_getMemorySize(unsigned id) { return core.get_memory_size ? core.get_memory_size(id) : 0; }
+
 void Core_open(const char* core_path, const char* tag_name) {
 	LOG_info("Core_open\n");
 	core.handle = dlopen(core_path, RTLD_LAZY);
@@ -2910,6 +3192,8 @@ void Core_open(const char* core_path, const char* tag_name) {
 	core.get_region = dlsym(core.handle, "retro_get_region");
 	core.get_memory_data = dlsym(core.handle, "retro_get_memory_data");
 	core.get_memory_size = dlsym(core.handle, "retro_get_memory_size");
+	core.cheat_reset = dlsym(core.handle, "retro_cheat_reset");   // NUEVO
+	core.cheat_set = dlsym(core.handle, "retro_cheat_set");       // NUEVO
 	
 	void (*set_environment_callback)(retro_environment_t);
 	void (*set_video_refresh_callback)(retro_video_refresh_t);
@@ -2967,6 +3251,8 @@ void Core_load(void) {
 	LOG_info("game path: %s (%i)\n", game_info.path, game.size);
 	
 	core.load_game(&game_info);
+	RA_setGamePath(game.path);
+	RA_loadGame(core.tag, game_info.path, game_info.data, game_info.size);
 	
 	SRAM_read();
 	RTC_read();
@@ -2985,7 +3271,7 @@ void Core_load(void) {
 	LOG_info("aspect_ratio: %f (%ix%i) fps: %f\n", a, av_info.geometry.base_width,av_info.geometry.base_height, core.fps);
 }
 void Core_reset(void) {
-	core.reset();
+	core.reset(); RA_reset();
 }
 void Core_unload(void) {
 	SND_quit();
@@ -3109,11 +3395,70 @@ void Menu_init(void) {
 void Menu_quit(void) {
 	SDL_FreeSurface(menu.overlay);
 }
+
+static int Capture_wantsAspect(void) {
+	static const char* names[] = { "pcsx", "psx", "swanstation", "duckstation", "fbneo", "fbalpha", "mame", "cps", NULL };
+	for (int i=0; names[i]; i++) {
+		if (strstr(core.name, names[i])) return 1;
+	}
+	return 0;
+}
+
+static SDL_Surface* Capture_fix(SDL_Surface* src) {
+	if (!src || src->h<=0 || core.aspect_ratio<=0 || !Capture_wantsAspect()) return NULL;
+	double raw = (double)src->w / src->h;
+	double diff = raw>core.aspect_ratio ? raw / core.aspect_ratio : core.aspect_ratio / raw;
+	if (diff<1.03) return NULL;
+
+	int w = src->w;
+	int h = src->h;
+	if (core.aspect_ratio>raw) w = (int)(h * core.aspect_ratio + 0.5);
+	else h = (int)(w / core.aspect_ratio + 0.5);
+
+	SDL_Surface* dst = SDL_CreateRGBSurface(0, w, h, FIXED_DEPTH, RGBA_MASK_565);
+	if (!dst) return NULL;
+	SDL_BlitScaled(src, NULL, dst, NULL);
+	return dst;
+}
+
+// autoguardado + captura para el game switcher + disco (multidisco)
+static void Menu_autosave(void) {
+	State_autosave();
+
+	// captura del juego en el slot oculto
+	SDL_Surface* bitmap = menu.bitmap;
+	if (!bitmap && renderer.src) {
+		bitmap = SDL_CreateRGBSurfaceFrom(renderer.src, renderer.true_w, renderer.true_h, FIXED_DEPTH, renderer.src_p, RGBA_MASK_565);
+	}
+	if (bitmap) {
+		char bmp_path[256];
+		sprintf(bmp_path, "%s/%s.%d.bmp", menu.minui_dir, game.name, AUTO_RESUME_SLOT);
+		SDL_Surface* fixed = Capture_fix(bitmap);
+		SDL_RWops* out = SDL_RWFromFile(bmp_path, "wb");
+		if (out) SDL_SaveBMP_RW(fixed ? fixed : bitmap, out, 1);
+		if (fixed) SDL_FreeSurface(fixed);
+		if (bitmap!=menu.bitmap) SDL_FreeSurface(bitmap);
+	}
+
+	if (!menu.total_discs) return; // un solo disco: nada más que guardar
+
+	char txt_path[256];
+	sprintf(txt_path, "%s/%s.%d.txt", menu.minui_dir, game.name, AUTO_RESUME_SLOT);
+
+	for (int i=0; i<menu.total_discs; i++) {
+		if (exactMatch(menu.disc_paths[i], game.path)) {
+			putFile(txt_path, menu.disc_paths[i] + strlen(menu.base_path));
+			return;
+		}
+	}
+}
+
 void Menu_beforeSleep(void) {
+	Cheats_guardRemove();   // dormir o apagar no cuenta como crash
 	// LOG_info("beforeSleep\n");
 	SRAM_write();
 	RTC_write();
-	State_autosave();
+	 Menu_autosave();   // antes: State_autosave();
 	putFile(AUTO_RESUME_PATH, game.path + strlen(SDCARD_PATH));
 	PWR_setCPUSpeed(CPU_SPEED_MENU);
 }
@@ -3121,6 +3466,7 @@ void Menu_afterSleep(void) {
 	// LOG_info("beforeSleep\n");
 	unlink(AUTO_RESUME_PATH);
 	setOverclock(overclock);
+	Cheats_guardArm();      // si el juego sigue corriendo con pendientes, vuelve a vigilar
 }
 
 typedef struct MenuList MenuList;
@@ -3563,6 +3909,17 @@ static int OptionQuicksave_onConfirm(MenuList* list, int i) {
 	PWR_powerOff();
 }
 
+static int OptionReset_onConfirm(MenuList* list, int i) {
+	core.reset(); RA_reset();
+	Notice_show("Game reset");
+	show_menu = 0;
+	return 1;
+}
+
+static int OptionCheats_openMenu(MenuList* list, int i);
+static int OptionAchievements_openMenu(MenuList* list, int i);
+static int OptionGuide_openMenu(MenuList* list, int i);
+
 static MenuList options_menu = {
 	.type = MENU_LIST,
 	.items = (MenuItem[]) {
@@ -3571,6 +3928,10 @@ static MenuList options_menu = {
 		{"Controls",.on_confirm=OptionControls_openMenu},
 		{"Shortcuts",.on_confirm=OptionShortcuts_openMenu}, 
 		{"Save Changes",.on_confirm=OptionSaveChanges_openMenu},
+		{"Cheats",.on_confirm=OptionCheats_openMenu},
+		{"Achievements",.on_confirm=OptionAchievements_openMenu},
+		{"Guide", "Text guides from Guides/",.on_confirm=OptionGuide_openMenu},
+		{"Reset Game", .on_confirm=OptionReset_onConfirm},
 		{NULL},
 		{NULL},
 		{NULL},
@@ -3582,6 +3943,28 @@ static void OptionSaveChanges_updateDesc(void) {
 }
 
 #define OPTION_PADDING 8
+
+// Acorta item->name (solo para dibujar) para que no llegue al valor de la derecha.
+// Devuelve el ancho del nombre ya acortado, incluyendo el relleno de la píldora.
+static int Menu_fitName(MenuItem* item, int row_w, char* out) {
+	int pad = SCALE1(OPTION_PADDING);
+
+	// valor más ancho de ESTA fila (no el actual), así el recorte no cambia al alternar valores
+	int value_w = 0;
+	if (item->values) {
+		for (int k=0; item->values[k]; k++) {
+			int w = 0;
+			TTF_SizeUTF8(font.tiny, item->values[k], &w, NULL);
+			if (w>value_w) value_w = w;
+		}
+	}
+
+	int limit = row_w - value_w - pad - SCALE1(4); // 4 = separación mínima con el valor
+	int min_w = pad*2 + SCALE1(32);                // nunca dejar el nombre en nada
+	if (limit<min_w) limit = min_w;
+
+	return GFX_truncateText(font.small, item->name, out, limit, pad*2);
+}
 
 static int Menu_options(MenuList* list) {
 	MenuItem* items = list->items;
@@ -3652,6 +4035,26 @@ static int Menu_options(MenuList* list) {
 				end += 1;
 			}
 			dirty = 1;
+		}
+
+				else if (PAD_justRepeated(BTN_L1) || PAD_justRepeated(BTN_R1)) {
+			if (count>visible_rows) {
+				int old = selected;
+				if (PAD_justRepeated(BTN_L1)) {
+					selected -= visible_rows;
+					start -= visible_rows;
+					if (selected<0) selected = 0;
+					if (start<0) start = 0;
+				}
+				else {
+					selected += visible_rows;
+					start += visible_rows;
+					if (selected>count-1) selected = count-1;
+					if (start>count-visible_rows) start = count-visible_rows;
+				}
+				end = start + visible_rows;
+				if (selected!=old) dirty = 1;
+			}
 		}
 		else {
 			MenuItem* item = &items[selected];
@@ -3808,7 +4211,8 @@ static int Menu_options(MenuList* list) {
 				for (int i=start,j=0; i<end; i++,j++) {
 					MenuItem* item = &items[i];
 					SDL_Color text_color = COLOR_WHITE;
-
+					char display_name[256];
+					int name_w = Menu_fitName(item, mw, display_name);
 					if (j==selected_row) {
 						// gray pill
 						GFX_blitPill(ASSET_OPTION, screen, &(SDL_Rect){
@@ -3831,9 +4235,7 @@ static int Menu_options(MenuList* list) {
 					// TODO: blit a black pill on unselected rows (to cover longer item->values?) or truncate longer item->values?
 					if (j==selected_row) {
 						// white pill
-						int w = 0;
-						TTF_SizeUTF8(font.small, item->name, &w, NULL);
-						w += SCALE1(OPTION_PADDING*2);
+						int w = name_w;
 						GFX_blitPill(ASSET_BUTTON, screen, &(SDL_Rect){
 							ox,
 							oy+SCALE1(j*BUTTON_SIZE),
@@ -3844,7 +4246,7 @@ static int Menu_options(MenuList* list) {
 						
 						if (item->desc) desc = item->desc;
 					}
-					text = TTF_RenderUTF8_Blended(font.small, item->name, text_color);
+					text = TTF_RenderUTF8_Blended(font.small, display_name, text_color);
 					SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){
 						ox+SCALE1(OPTION_PADDING),
 						oy+SCALE1((j*BUTTON_SIZE)+1)
@@ -3890,6 +4292,8 @@ static int Menu_options(MenuList* list) {
 				for (int i=start,j=0; i<end; i++,j++) {
 					MenuItem* item = &items[i];
 					SDL_Color text_color = COLOR_WHITE;
+					char display_name[256];                              // NUEVO
+					int name_w = Menu_fitName(item, mw, display_name);   // NUEVO
 
 					if (j==selected_row) {
 						// gray pill
@@ -3900,11 +4304,9 @@ static int Menu_options(MenuList* list) {
 							SCALE1(BUTTON_SIZE)
 						});
 						
-						// white pill
-						int w = 0;
-						TTF_SizeUTF8(font.small, item->name, &w, NULL);
-						w += SCALE1(OPTION_PADDING*2);
-						GFX_blitPill(ASSET_BUTTON, screen, &(SDL_Rect){
+							// white pill
+							int w = name_w;
+							GFX_blitPill(ASSET_BUTTON, screen, &(SDL_Rect){
 							ox,
 							oy+SCALE1(j*BUTTON_SIZE),
 							w,
@@ -3914,7 +4316,7 @@ static int Menu_options(MenuList* list) {
 						
 						if (item->desc) desc = item->desc;
 					}
-					text = TTF_RenderUTF8_Blended(font.small, item->name, text_color);
+					text = TTF_RenderUTF8_Blended(font.small, display_name, text_color);
 					SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){
 						ox+SCALE1(OPTION_PADDING),
 						oy+SCALE1((j*BUTTON_SIZE)+1)
@@ -3942,6 +4344,14 @@ static int Menu_options(MenuList* list) {
 				int oy = SCALE1((PILL_SIZE - SCROLL_HEIGHT) / 2);
 				if (start>0) GFX_blitAsset(ASSET_SCROLL_UP,   NULL, screen, &(SDL_Rect){ox, SCALE1(PADDING) + oy});
 				if (end<count) GFX_blitAsset(ASSET_SCROLL_DOWN, NULL, screen, &(SDL_Rect){ox, screen->h - SCALE1(PADDING + PILL_SIZE + BUTTON_SIZE) + oy});
+				char pos_text[32];
+				sprintf(pos_text, "%i/%i", selected+1, count);
+				text = TTF_RenderUTF8_Blended(font.tiny, pos_text, COLOR_WHITE);
+				SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){
+					SCALE1(PADDING + BUTTON_PADDING),
+					SCALE1(PADDING) + (SCALE1(PILL_SIZE) - text->h) / 2
+				});
+				SDL_FreeSurface(text);
 			}
 			
 			if (!desc && list->desc) desc = list->desc;
@@ -4132,9 +4542,7 @@ static void Menu_updateState(void) {
 	// LOG_info("save_path: %s (%i)\n", save_path, menu.save_exists);
 	// LOG_info("bmp_path: %s txt_path: %s (%i)\n", menu.bmp_path, menu.txt_path, menu.preview_exists);
 }
-static void Menu_saveState(void) {
-	// LOG_info("Menu_saveState\n");
-
+static void Menu_saveSlot(void) {
 	Menu_updateState();
 	
 	if (menu.total_discs) {
@@ -4144,8 +4552,10 @@ static void Menu_saveState(void) {
 	
 	SDL_Surface* bitmap = menu.bitmap;
 	if (!bitmap) bitmap = SDL_CreateRGBSurfaceFrom(renderer.src, renderer.true_w, renderer.true_h, FIXED_DEPTH, renderer.src_p, RGBA_MASK_565);
+	SDL_Surface* fixed = Capture_fix(bitmap);
 	SDL_RWops* out = SDL_RWFromFile(menu.bmp_path, "wb");
-	SDL_SaveBMP_RW(bitmap, out, 1);
+	SDL_SaveBMP_RW(fixed ? fixed : bitmap, out, 1);
+	if (fixed) SDL_FreeSurface(fixed);
 	
 	// LOG_info("%s %ix%i\n", menu.bmp_path, bitmap->w,bitmap->h);
 	
@@ -4154,6 +4564,10 @@ static void Menu_saveState(void) {
 	state_slot = menu.slot;
 	putInt(menu.slot_path, menu.slot);
 	State_write();
+}
+static void Menu_saveState(void) {
+	Menu_saveSlot();
+	Notice_show("State saved");
 }
 static void Menu_loadState(void) {
 	// LOG_info("Menu_loadState\n");
@@ -4178,6 +4592,7 @@ static void Menu_loadState(void) {
 		state_slot = menu.slot;
 		putInt(menu.slot_path, menu.slot);
 		State_read();
+		Notice_show("State loaded");
 	}
 }
 
@@ -4221,7 +4636,19 @@ static char* getAlias(char* path, char* alias) {
 	}
 }
 
+#define MU_BEFORE_SLEEP Menu_beforeSleep
+#define MU_AFTER_SLEEP Menu_afterSleep
+#define MU_MUTE(on) (nav_mute = (on))
+#define MU_NAVMASK(m) (nav_mask = (m))
+#define MU_UNLOCK_SOUND() Nav_play(SFX_UNLOCK, 0)
+#define MU_CLICK() do { if (nav_active && !nav_mute && NavSound_isOn()) Nav_play(SFX_SCROLL, 1); } while (0)
+#define MU_REDUCED 1
+#define MU_MENU_BAR_BG 0
+#include "music_ui.h"
+
 static void Menu_loop(void) {
+	nav_active = 1; // sonido de navegacion solo dentro del menu
+	unlink(MU_WOKE); // un despertar anterior (en juego) no debe abrir la Pantalla de bloqueo aqui
 	menu.bitmap = SDL_CreateRGBSurfaceFrom(renderer.src, renderer.true_w, renderer.true_h, FIXED_DEPTH, renderer.src_p, RGBA_MASK_565);
 	// LOG_info("Menu_loop:menu.bitmap %ix%i\n", menu.bitmap->w,menu.bitmap->h);
 	
@@ -4235,6 +4662,7 @@ static void Menu_loop(void) {
 		screen = GFX_resize(DEVICE_WIDTH,DEVICE_HEIGHT,DEVICE_PITCH);
 	}
 	
+	Cheats_guardRemove();   // con el menú abierto el juego no corre
 	SRAM_write();
 	RTC_write();
 	PWR_warn(0);
@@ -4281,6 +4709,13 @@ static void Menu_loop(void) {
 	SDL_Surface* preview = SDL_CreateRGBSurface(SDL_SWSURFACE,DEVICE_WIDTH/2,DEVICE_HEIGHT/2,FIXED_DEPTH,RGBA_MASK_565); // TODO: retain until changed?
 	
 	while (show_menu) {
+		if (guide_pending) { // shortcut: straight to the guide, then back to the game
+			guide_pending = 0;
+			PAD_reset();
+			OptionGuide_openMenu(NULL, 0);
+			show_menu = 0;
+			break;
+		}
 		GFX_startFrame();
 		uint32_t now = SDL_GetTicks();
 
@@ -4346,9 +4781,9 @@ static void Menu_loop(void) {
 				break;
 				
 				case ITEM_SAVE: {
-					Menu_saveState();
-					status = STATUS_SAVE;
-					show_menu = 0;
+					Menu_saveSlot();
+					Menu_updateState();
+					dirty = 1;
 				}
 				break;
 				case ITEM_LOAD: {
@@ -4359,7 +4794,7 @@ static void Menu_loop(void) {
 				break;
 				case ITEM_OPTS: {
 					if (simple_mode) {
-						core.reset();
+						core.reset(); RA_reset();
 						status = STATUS_RESET;
 						show_menu = 0;
 					}
@@ -4381,7 +4816,9 @@ static void Menu_loop(void) {
 					}
 				}
 				break;
-				case ITEM_QUIT:
+					case ITEM_QUIT:
+					GFX_transitionOut(); // imagen a negro antes de guardar y salir
+					Menu_autosave();
 					status = STATUS_QUIT;
 					show_menu = 0;
 					quit = 1; // TODO: tmp?
@@ -4391,6 +4828,10 @@ static void Menu_loop(void) {
 		}
 
 		PWR_update(&dirty, &show_setting, Menu_beforeSleep, Menu_afterSleep);
+		mu_bg = backing; // the Mini Player is drawn over the game, not over the menu
+		int mu_ran = Mu_hook(screen, &dirty); // L2+R2: Mini Player
+		mu_bg = NULL;
+		if (mu_ran) continue;
 		
 		if (dirty) {
 			GFX_clear(screen);
@@ -4529,6 +4970,7 @@ static void Menu_loop(void) {
 				}
 			}
 	
+			Mu_drawBar(screen, -1); // botones del Mini Player + aviso L2 + R2
 			GFX_flip(screen);
 			dirty = 0;
 		}
@@ -4547,6 +4989,7 @@ static void Menu_loop(void) {
 		if (restore_w!=DEVICE_WIDTH || restore_h!=DEVICE_HEIGHT) {
 			screen = GFX_resize(restore_w,restore_h,restore_p);
 		}
+		Cheats_guardArm();  // el juego vuelve a correr
 		GFX_setEffect(screen_effect);
 		GFX_clear(screen);
 		video_refresh_callback(renderer.src, renderer.true_w, renderer.true_h, renderer.src_p);
@@ -4569,6 +5012,7 @@ static void Menu_loop(void) {
 	menu.bitmap = NULL;
 	SDL_FreeSurface(backing);
 	PWR_disableAutosleep();
+	nav_active = 0;
 }
 
 // TODO: move to PWR_*?
@@ -4598,6 +5042,7 @@ finish:
 
 static void trackFPS(void) {
 	cpu_ticks += 1;
+	Cheats_tick();
 	static int last_use_ticks = 0;
 	uint32_t now = SDL_GetTicks();
 	if (now - sec_start>=1000) {
@@ -4657,16 +5102,982 @@ static void* coreThread(void *arg) {
 		pthread_mutex_unlock(&core_mx);
 		
 		if (run) {
+			__atomic_store_n(&core_running, 1, __ATOMIC_SEQ_CST); // sin core_mx: el hilo principal lo sostiene mientras presenta el cuadro
 			core.run();
 			limitFF();
 			trackFPS();
+			__atomic_add_fetch(&core_runs, 1, __ATOMIC_SEQ_CST);
+			__atomic_store_n(&core_running, 0, __ATOMIC_SEQ_CST);
+			pthread_cond_signal(&core_rq); // avisa que termino el cuadro aunque el core no haya enviado video
 		}
+		else usleep(1000);
 	}
 	pthread_exit(NULL);
 }
 
+#define MAX_CHEATS 1024
+typedef struct Cheat {
+	char name[128];
+	char code[256];
+	int enabled;   // el usuario lo quiere activo
+	int pending;   // activo, pero aún no demostró ser estable (vigilado)
+	int suspect;   // estaba pendiente cuando el juego falló
+	int set;       // tipo de truco (índice en cheat_set_label): Normal, Action Replay, Game Genie...
+} Cheat;
+
+static Cheat cheats[MAX_CHEATS];
+static int cheat_count = 0;
+static int cheat_nsets = 0;
+static char cheat_set_label[CF_MAX_SETS][24];
+static char cheat_set_file[CF_MAX_SETS][MAX_PATH];
+static int cheats_already_loaded = 0;
+static int cheats_watch = 0;   // hay cheats pendientes bajo vigilancia
+static int cheats_frames = 0;  // frames emulados desde que empezó la vigilancia
+static int cheats_busy = 0;    // el menú de cheats está abierto
+static int cheats_dirty = 0;   // el usuario cambió algo en el menú
+
+static MenuItem cheats_menu_items[MAX_CHEATS + 1];
+static char* cheat_switch_labels[] = { "Disabled", "Enabled", NULL };
+static int cheat_map[MAX_CHEATS];
+static char cheat_labels[MAX_CHEATS][136];  // antes 72: "• " + 127 de nombre + terminador
+static char cheat_descs[MAX_CHEATS][160];   // NUEVO: nombre partido en líneas para el pie
+
+static void Cheats_setLabel(int pos, int real) {
+	Cheat* c = &cheats[real];
+	snprintf(cheat_labels[pos], sizeof(cheat_labels[pos]), "%s%s%s",
+		c->enabled ? "\xE2\x80\xA2 " : "",   // •
+		c->suspect ? "<!> " : "",
+		c->name);
+}
+
+// 0 = activos, 1 = sospechosos desactivados, 2 = el resto
+static int Cheats_group(int j) {
+	if (cheats[j].enabled) return 0;
+	if (cheats[j].suspect) return 1;
+	return 2;
+}
+static MenuList cheats_menu_list;
+
+// decodifica entidades HTML comunes en el sitio (el resultado nunca es más largo que la entrada)
+static void Cheats_decodeEntities(char* s) {
+	static const struct { const char* ent; char ch; } map[] = {
+		{"&quot;", '"'},
+		{"&amp;",  '&'},
+		{"&apos;", '\''},
+		{"&#39;",  '\''},
+		{"&lt;",   '<'},
+		{"&gt;",   '>'},
+		{NULL, 0}
+	};
+	char* r = s;
+	char* w = s;
+	while (*r) {
+		if (*r=='&') {
+			int matched = 0;
+			for (int k=0; map[k].ent; k++) {
+				size_t n = strlen(map[k].ent);
+				if (!strncmp(r, map[k].ent, n)) {
+					*w++ = map[k].ch;
+					r += n;
+					matched = 1;
+					break;
+				}
+			}
+			if (matched) continue;
+		}
+		*w++ = *r++;
+	}
+	*w = '\0';
+}
+
+// lee un .cht y agrega sus trucos al final de cheats[] con el tipo "set"
+static void Cheats_parseFile(const char* path, int set) {
+	FILE* f = fopen(path, "r");
+	if (!f) return;
+	int off = cheat_count;
+	char line[512];
+	int idx = -1;
+	while (fgets(line, sizeof(line), f)) {
+		char* n = strchr(line, 13); if (n) *n = 0;
+		n = strchr(line, 10); if (n) *n = 0;
+		if (strncmp(line, "cheat", 5) != 0) continue;
+
+		char* eq = strchr(line, 61);
+		if (!eq) continue;
+		*eq = 0;
+		char* prop = line + 5;
+		char* val = eq + 1;
+		while (*val == ' ' || *val == '\t') val++; // quita espacios tras el "="
+
+		int c_idx = atoi(prop);
+		if (c_idx < 0 || off + c_idx >= MAX_CHEATS) continue;
+		int real = off + c_idx;
+
+		if (strstr(prop, "_desc")) {
+			idx = c_idx;
+			if (real >= cheat_count) cheat_count = real + 1;
+			if (*val == '"') {
+				val++;
+				char* end_q = strrchr(val, '"');
+				if (end_q) *end_q = 0;
+			}
+			Cheats_decodeEntities(val);
+			strncpy(cheats[real].name, val, 127);
+			cheats[real].name[127] = 0;
+			cheats[real].enabled = 0;
+			cheats[real].set = set;
+		}
+		else if (strstr(prop, "_code") && idx == c_idx) {
+			if (*val == '"') {
+				val++;
+				char* end_q = strrchr(val, '"');
+				if (end_q) *end_q = 0;
+			}
+			strncpy(cheats[real].code, val, 255);
+			cheats[real].code[255] = 0;
+		}
+		else if (strstr(prop, "_enable") && idx == c_idx) {
+			cheats[real].enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+		}
+	}
+	fclose(f);
+}
+
+static void Cheats_load(void) {
+	cheat_count = 0;
+	cheat_nsets = 0;
+	memset(cheats, 0, sizeof(cheats));
+
+	char rom_base_name[MAX_PATH];
+	strcpy(rom_base_name, game.path);
+	char* dot = strrchr(rom_base_name, '.');
+	if (dot) *dot = 0;
+	char* slash = strrchr(rom_base_name, '/');
+	char* file_title = slash ? slash + 1 : rom_base_name;
+
+	// todos los .cht del juego: el normal y los de cada tipo (Action Replay, Game Genie...)
+	const char* folders[2] = { core.tag, core.name };
+	CheatFile files[CF_MAX_SETS];
+	int nfiles = CF_gather(file_title, folders, SDCARD_PATH, files, CF_MAX_SETS);
+	for (int i = 0; i < nfiles; i++) {
+		int s = cheat_nsets;
+		int before = cheat_count;
+		Cheats_parseFile(files[i].path, s);
+		int any = 0;
+		for (int j = before; j < cheat_count; j++) {
+			if (cheats[j].name[0] && cheats[j].set == s) { any = 1; break; }
+		}
+		if (!any) { // archivo vacío o ilegible: no crea un tipo
+			memset(&cheats[before], 0, sizeof(Cheat) * (size_t)(cheat_count - before));
+			cheat_count = before;
+			continue;
+		}
+		snprintf(cheat_set_label[s], sizeof(cheat_set_label[s]), "%s", files[i].label);
+		snprintf(cheat_set_file[s], sizeof(cheat_set_file[s]), "%s", files[i].path);
+		cheat_nsets++;
+	}
+}
+
+static void Cheats_apply(void) {
+	if (!core.cheat_reset || !core.cheat_set) return;
+
+	core.cheat_reset();
+	for (int i = 0; i < cheat_count; i++) {
+		if (cheats[i].enabled && cheats[i].code[0]) {
+			core.cheat_set((unsigned)i, true, cheats[i].code);
+		}
+	}
+}
+
+#define CHEATS_STABLE_SECONDS 60
+
+static void Cheats_path(char* out, const char* ext) {
+	snprintf(out, MAX_PATH, "%s/%s.%s", core.config_dir, game.name, ext);
+}
+
+// ---- centinela: existe solo mientras el juego corre con cheats pendientes ----
+static void Cheats_guardWrite(void) {
+	if (!game.is_open) return;
+	char path[MAX_PATH];
+	Cheats_path(path, "cheatguard");
+	putFile(path, "1");
+	sync(); // tiene que estar en la SD antes de que algo pueda fallar
+}
+static void Cheats_guardRemove(void) {
+	if (!game.is_open) return;
+	char path[MAX_PATH];
+	Cheats_path(path, "cheatguard");
+	if (!exists(path)) return;
+	unlink(path);
+	sync();
+}
+static void Cheats_guardArm(void) {
+	if (cheats_watch && !show_menu) Cheats_guardWrite();
+}
+
+// ---- estado por juego: "nombre<TAB>EPS" (E=activo, P=pendiente, S=sospechoso) ----
+static void Cheats_saveState(void) {
+	if (!game.is_open) return;
+	char path[MAX_PATH];
+	Cheats_path(path, "cheats");
+	FILE* f = fopen(path, "w");
+	if (!f) return;
+	for (int i = 0; i < cheat_count; i++) {
+		Cheat* c = &cheats[i];
+		if (!c->name[0] || !(c->enabled || c->suspect)) continue;
+		// los trucos normales se guardan con su nombre; los de otro tipo llevan "[Tipo] " delante
+		if (strcmp(cheat_set_label[c->set], CF_NORMAL)) fprintf(f, "[%s] %s\t%d%d%d\n", cheat_set_label[c->set], c->name, c->enabled, c->pending, c->suspect);
+		else fprintf(f, "%s\t%d%d%d\n", c->name, c->enabled, c->pending, c->suspect);
+	}
+	fclose(f);
+	sync();
+}
+static void Cheats_readState(void) {
+	char path[MAX_PATH];
+	Cheats_path(path, "cheats");
+	FILE* f = fopen(path, "r");
+	if (!f) return;
+
+	char line[256];
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		char* tab = strrchr(line, '\t');
+		if (!tab || strlen(tab + 1) < 3) continue;
+		*tab = '\0';
+		// tipo de truco: "[Tipo] nombre" o, sin prefijo, el normal
+		const char* nm = line;
+		int want_set = -1;
+		if (line[0] == '[') {
+			for (int s = 0; s < cheat_nsets && want_set < 0; s++) {
+				size_t ll = strlen(cheat_set_label[s]);
+				if (strcmp(cheat_set_label[s], CF_NORMAL) && !strncmp(line + 1, cheat_set_label[s], ll) && !strncmp(line + 1 + ll, "] ", 2)) {
+					want_set = s;
+					nm = line + 1 + ll + 2;
+				}
+			}
+		}
+		if (want_set < 0) {
+			for (int s = 0; s < cheat_nsets; s++) if (!strcmp(cheat_set_label[s], CF_NORMAL)) want_set = s;
+		}
+		if (want_set < 0) continue;
+		for (int j = 0; j < cheat_count; j++) {
+			Cheat* c = &cheats[j];
+			// el primero sin asignar con ese nombre (por si hay nombres repetidos)
+			if (c->set == want_set && c->name[0] && !c->enabled && !c->suspect && !strcmp(c->name, nm)) {
+				c->enabled = (tab[1] == '1');
+				c->pending = (tab[2] == '1');
+				c->suspect = (tab[3] == '1');
+				break;
+			}
+		}
+	}
+	fclose(f);
+}
+
+// solo puede haber un tipo de truco activo a la vez: si "keep" >= 0 se conserva ese; si no, el primero que tenga activos
+static void Cheats_enforceSingle(int keep) {
+	if (keep < 0) {
+		for (int i = 0; i < cheat_count; i++) {
+			if (cheats[i].name[0] && cheats[i].enabled) { keep = cheats[i].set; break; }
+		}
+	}
+	if (keep < 0) return;
+	for (int i = 0; i < cheat_count; i++) {
+		if (cheats[i].set != keep && cheats[i].enabled) {
+			cheats[i].enabled = 0;
+			cheats[i].pending = 0;
+		}
+	}
+}
+
+static int Cheats_hasPending(void) {
+	for (int i = 0; i < cheat_count; i++) {
+		if (cheats[i].enabled && cheats[i].pending) return 1;
+	}
+	return 0;
+}
+
+// llamada al salir del menú Cheats: guarda estado, arma el centinela ANTES de aplicar
+static void Cheats_commit(void) {
+	cheats_frames = 0;
+	cheats_watch = Cheats_hasPending();
+	Cheats_saveState();
+	if (cheats_watch) Cheats_guardWrite();
+	else Cheats_guardRemove();
+
+	Cheats_apply();
+
+	// con el menú abierto el juego no corre; el centinela se rearma al cerrarlo
+	if (show_menu) Cheats_guardRemove();
+}
+
+// llamada una vez al arrancar el juego
+static void Cheats_boot(void) {
+	Cheats_load();
+	cheats_already_loaded = 1;
+
+	char guard[MAX_PATH], state[MAX_PATH], warn[MAX_PATH];
+	Cheats_path(guard, "cheatguard");
+	Cheats_path(state, "cheats");
+	Cheats_path(warn, "cheatwarn");
+
+	int crashed = exists(guard);
+	if (crashed) {
+		unlink(guard);
+		sync();
+	}
+		if (cheat_count == 0) {
+		if (state_loaded_at_boot) Notice_show("State loaded");
+		return;
+	}
+		int n = 0;
+
+	if (exists(state)) {
+		// el estado del usuario manda sobre los enable=true del .cht
+		for (int i = 0; i < cheat_count; i++) cheats[i].enabled = 0;
+		Cheats_readState();
+	}
+	else {
+		// primera vez: los enable=true del .cht se vigilan como pendientes
+		for (int i = 0; i < cheat_count; i++) {
+			if (cheats[i].enabled) cheats[i].pending = 1;
+		}
+	}
+
+	Cheats_enforceSingle(-1);
+
+	if (crashed) {
+		// los pendientes eran los culpables posibles; los estables siguen activos
+		for (int i = 0; i < cheat_count; i++) {
+			Cheat* c = &cheats[i];
+			if (c->enabled && c->pending) {
+				c->enabled = 0;
+				c->pending = 0;
+				c->suspect = 1;
+				n++;
+			}
+		}
+		if (n) putFile(warn, "1"); // aviso pendiente para el menú Cheats
+		Cheats_saveState();
+	}
+
+	cheats_frames = 0;
+	cheats_watch = Cheats_hasPending();
+	if (cheats_watch) Cheats_guardWrite();
+
+	int any = 0;
+	for (int i = 0; i < cheat_count; i++) {
+		if (cheats[i].enabled) { any = 1; break; }
+	}
+	if (any) Cheats_apply();
+
+	char msg[96];
+	snprintf(msg, sizeof(msg), "%s%s",
+		state_loaded_at_boot ? "State loaded • " : "",
+		n ? "Cheats disabled (crash)" : (any ? "Cheats applied" : "Cheats file found"));
+	Notice_show(msg);
+}
+
+// llamada tras cada core.run(): cuenta frames emulados (no tiempo de reloj)
+static void Cheats_tick(void) {
+	if (!cheats_watch || cheats_busy) return;
+
+	int need = (int)(core.fps * CHEATS_STABLE_SECONDS);
+	if (need < 600) need = 3600; // fps desconocido
+	if (++cheats_frames < need) return;
+
+	// 60 s de juego real sin fallar: los pendientes pasan a estables
+	for (int i = 0; i < cheat_count; i++) {
+		if (cheats[i].pending) {
+			cheats[i].pending = 0;
+			cheats[i].suspect = 0;
+		}
+	}
+	cheats_watch = 0;
+	Cheats_guardRemove();
+	Cheats_saveState();
+}
+
+static int OptionCheats_onOptionChanged(MenuList* list, int i) {
+	MenuItem* item = &list->items[i];
+	int real = cheat_map[i];
+	Cheat* c = &cheats[real];
+
+	if (item->value == 1 && !c->enabled) {
+		c->enabled = 1;
+		c->pending = 1;   // vigilado hasta completar 60 s de juego
+		Cheats_enforceSingle(c->set); // activar uno de este tipo apaga los de otros tipos
+	}
+	else if (item->value == 0) {
+		c->enabled = 0;
+		c->pending = 0;   // si era sospechoso, sigue marcado
+	}
+	cheats_dirty = 1;
+	Cheats_setLabel(i, real);
+	return MENU_CALLBACK_NOP;
+}
+
+static int OptionCheats_onConfirm(MenuList* list, int i) {
+	char full[256];
+	snprintf(full, sizeof(full), "%s", cheats[cheat_map[i]].name);
+	GFX_wrapText(font.medium, full, SCALE1(240), 7);   // igual que las opciones del core
+	return Menu_message(full, (char*[]){ "B","BACK", NULL });
+}
+
+// lista de trucos de un tipo (Normal, Action Replay...); al cerrar aplica y guarda si hubo cambios
+static void Cheats_openSet(int set) {
+	// grupos: activos, sospechosos, resto (orden original dentro de cada grupo)
+	int pos = 0;
+	for (int group = 0; group < 3; group++) {
+		for (int j = 0; j < cheat_count; j++) {
+			if (!cheats[j].name[0] || cheats[j].set != set) continue;
+			if (Cheats_group(j) != group) continue;
+
+			cheat_map[pos] = j;
+			Cheats_setLabel(pos, j);
+
+			MenuItem* item = &cheats_menu_items[pos];
+			memset(item, 0, sizeof(MenuItem));
+			item->key = cheat_labels[pos];
+			item->name = cheat_labels[pos];
+			snprintf(cheat_descs[pos], sizeof(cheat_descs[pos]), "%s", cheats[j].name);
+			GFX_wrapText(font.tiny, cheat_descs[pos], SCALE1(240), 3);
+			item->desc = cheat_descs[pos];
+			item->value = cheats[j].enabled ? 1 : 0;
+			item->values = cheat_switch_labels;
+			pos++;
+		}
+	}
+	int menu_count = pos;
+	if (menu_count == 0) {
+		Menu_message("No cheats found.", (char*[]){ "B","BACK", NULL });
+		return;
+	}
+	memset(&cheats_menu_items[menu_count], 0, sizeof(MenuItem));
+
+	cheats_menu_list.type = MENU_VAR;
+	cheats_menu_list.on_confirm = OptionCheats_onConfirm;
+	cheats_menu_list.on_change = OptionCheats_onOptionChanged;
+	cheats_menu_list.items = cheats_menu_items;
+	cheats_menu_list.max_width = 0;
+
+	cheats_busy = 1;
+	cheats_dirty = 0;
+	Menu_options(&cheats_menu_list);
+
+	if (cheats_dirty) {
+		cheats_dirty = 0;
+		Cheats_commit();
+	}
+	cheats_busy = 0;
+}
+
+// ---- varios tipos de truco: lista de tipos con • en el que está en uso ----
+static MenuItem cheat_set_items[CF_MAX_SETS + 1];
+static char cheat_set_labels[CF_MAX_SETS][48];
+static char cheat_set_descs[CF_MAX_SETS][MAX_PATH];
+static int cheat_set_map[CF_MAX_SETS];
+static MenuList cheat_set_list;
+
+// 0 = con trucos activos, 1 = con sospechosos, 2 = el resto
+static int Cheats_setGroup(int s) {
+	int sus = 0;
+	for (int j = 0; j < cheat_count; j++) {
+		if (cheats[j].set != s || !cheats[j].name[0]) continue;
+		if (cheats[j].enabled) return 0;
+		if (cheats[j].suspect) sus = 1;
+	}
+	return sus ? 1 : 2;
+}
+
+static void Cheats_setLabels(void) {
+	for (int p = 0; p < cheat_nsets; p++) {
+		int s = cheat_set_map[p];
+		int g = Cheats_setGroup(s);
+		snprintf(cheat_set_labels[p], sizeof(cheat_set_labels[p]), "%s%s%s",
+			g == 0 ? "\xE2\x80\xA2 " : "", g == 1 ? "<!> " : "", cheat_set_label[s]);
+	}
+}
+
+static int OptionCheatSets_onConfirm(MenuList* list, int i) {
+	Cheats_openSet(cheat_set_map[i]);
+	Cheats_setLabels(); // el • sigue al tipo que quedó en uso
+	return MENU_CALLBACK_NOP;
+}
+
+static int OptionCheats_openMenu(MenuList* list, int i) {
+	if (!cheats_already_loaded) {
+		Cheats_load();
+		cheats_already_loaded = 1;
+	}
+	if (cheat_count == 0) {
+		Menu_message("No cheats found.", (char*[]){ "B","BACK", NULL });
+		return MENU_CALLBACK_NOP;
+	}
+
+	// aviso de crash (una sola vez)
+	char warn[MAX_PATH];
+	Cheats_path(warn, "cheatwarn");
+	if (exists(warn)) {
+		unlink(warn);
+		Menu_message("Cheats were disabled because the\ngame crashed. Suspects are\nmarked with <!>", (char*[]){ "A","OKAY", NULL });
+	}
+
+	// un solo tipo: directo a la lista de trucos, como siempre
+	if (cheat_nsets <= 1) {
+		Cheats_openSet(0);
+		return MENU_CALLBACK_NOP;
+	}
+
+	// tipos: activos primero, luego sospechosos, luego el resto en orden alfabético
+	int pos = 0;
+	for (int group = 0; group < 3; group++) {
+		int first = pos;
+		for (int s = 0; s < cheat_nsets; s++) {
+			if (Cheats_setGroup(s) == group) cheat_set_map[pos++] = s;
+		}
+		// el orden de los tipos ya es "Normal" y luego alfabético; en la lista se muestra alfabético a secas
+		for (int a = first; a < pos; a++) {
+			for (int b = a + 1; b < pos; b++) {
+				if (strcasecmp(cheat_set_label[cheat_set_map[b]], cheat_set_label[cheat_set_map[a]]) < 0) {
+					int t = cheat_set_map[a];
+					cheat_set_map[a] = cheat_set_map[b];
+					cheat_set_map[b] = t;
+				}
+			}
+		}
+	}
+	Cheats_setLabels();
+	for (int p = 0; p < cheat_nsets; p++) {
+		MenuItem* item = &cheat_set_items[p];
+		memset(item, 0, sizeof(MenuItem));
+		item->name = cheat_set_labels[p];
+		const char* path = cheat_set_file[cheat_set_map[p]];
+		const char* base = strrchr(path, '/');
+		snprintf(cheat_set_descs[p], sizeof(cheat_set_descs[p]), "%s", base ? base + 1 : path);
+		GFX_wrapText(font.tiny, cheat_set_descs[p], SCALE1(240), 3);
+		item->desc = cheat_set_descs[p];
+	}
+	memset(&cheat_set_items[cheat_nsets], 0, sizeof(MenuItem));
+	cheat_set_list.type = MENU_LIST; // solo cápsula blanca al seleccionar (sin cápsula gris extendida: no hay toggle)
+	cheat_set_list.on_confirm = OptionCheatSets_onConfirm;
+	cheat_set_list.on_change = NULL;
+	cheat_set_list.items = cheat_set_items;
+	cheat_set_list.max_width = 0;
+	Menu_options(&cheat_set_list);
+
+	return MENU_CALLBACK_NOP;
+}
+
+static SDL_Surface* Ach_badge(const char* path, int size, int radius) {
+	if (!path || !path[0]) return NULL;
+	SDL_Surface* src = IMG_Load(path);
+	if (!src) return NULL;
+	SDL_Surface* dst = SDL_CreateRGBSurface(0, size, size, 32, 0x00ff0000,0x0000ff00,0x000000ff,0xff000000);
+	if (!dst) {
+		SDL_FreeSurface(src);
+		return NULL;
+	}
+	SDL_FillRect(dst, NULL, 0);
+	SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_NONE);
+	SDL_BlitScaled(src, NULL, dst, NULL);
+	SDL_FreeSurface(src);
+
+	if (radius > 0) {
+		uint32_t* px = (uint32_t*)dst->pixels;
+		int pitch = dst->pitch / 4;
+		for (int y=0; y<radius; y++) {
+			for (int x=0; x<radius; x++) {
+				float dx = radius - x - 0.5f;
+				float dy = radius - y - 0.5f;
+				if (dx*dx + dy*dy > (float)radius*radius) {
+					px[y*pitch + x] = 0;
+					px[y*pitch + (size-1-x)] = 0;
+					px[(size-1-y)*pitch + x] = 0;
+					px[(size-1-y)*pitch + (size-1-x)] = 0;
+				}
+			}
+		}
+	}
+	return dst;
+}
+
+static void Toast_fillPill(SDL_Surface* s, uint32_t color) {
+	uint32_t* px = (uint32_t*)s->pixels;
+	int pitch = s->pitch / 4;
+	float r = s->h / 2.0f;
+	for (int y=0; y<s->h; y++) {
+		float dy = y + 0.5f - r;
+		float inset = r - sqrtf(r*r - dy*dy);
+		int x0 = (int)(inset + 0.5f);
+		for (int x=x0; x<s->w-x0; x++) px[y*pitch + x] = color;
+	}
+}
+
+// iconos de "completado" (medalla) y "masterizado" (corona): fila y=384 de assets@4x.png,
+// x=128 medalla y x=192 corona, 64x64 px cada uno
+static SDL_Surface* toast_sheet = NULL;
+static int toast_sheet_tried = 0;
+
+static SDL_Surface* Toast_icon(int which, int size) {
+	if (!toast_sheet_tried) {
+		toast_sheet_tried = 1;
+		toast_sheet = IMG_Load(RES_PATH "/assets@4x.png");
+		if (!toast_sheet) {
+			char path[MAX_PATH];
+			snprintf(path, sizeof(path), RES_PATH "/assets@%ix.png", SCALE1(1));
+			toast_sheet = IMG_Load(path);
+		}
+		if (toast_sheet) SDL_SetSurfaceBlendMode(toast_sheet, SDL_BLENDMODE_NONE); // copia el alfa tal cual
+	}
+	if (!toast_sheet || size <= 0) return NULL;
+	float f = toast_sheet->w / 512.0f; // 4x = 1.0, 3x = 0.75...
+	SDL_Rect src = { (int)((128 + 64 * which) * f), (int)(384 * f), (int)(64 * f), (int)(64 * f) };
+	if (src.w < 1 || src.x + src.w > toast_sheet->w || src.y + src.h > toast_sheet->h) return NULL;
+	SDL_Surface* dst = SDL_CreateRGBSurface(0, size, size, 32, 0x00ff0000,0x0000ff00,0x000000ff,0xff000000);
+	if (!dst) return NULL;
+	SDL_FillRect(dst, NULL, 0);
+	SDL_BlitScaled(toast_sheet, &src, dst, NULL);
+	SDL_SetSurfaceBlendMode(dst, SDL_BLENDMODE_BLEND);
+	return dst;
+}
+
+static void Toast_render(const char* title, const char* suffix, const char* badge_path, int kind, int frames) {
+	int h = SCALE1(38);
+	int icon = SCALE1(32);
+	int inset = (h - icon) / 2;
+	int pad = SCALE1(14);
+	int gap = SCALE1(10);
+	if (!suffix) suffix = "";
+	// 1 = logro, 2 = completado, 3 = masterizado (0, 4 y 5 son el aviso de inicio de juego)
+	if (kind == RA_TOAST_ACH) Sfx_play(SFX_ACHIEVEMENT);
+	else if (kind == RA_TOAST_COMPLETE) Sfx_play(SFX_COMPLETE);
+	else if (kind == RA_TOAST_MASTERED) Sfx_play(SFX_MASTERED);
+
+	// completado/masterizado: la medalla o corona va a la izquierda en lugar de la imagen
+	SDL_Surface* badge = (kind == RA_TOAST_COMPLETE || kind == RA_TOAST_MASTERED)
+		? Toast_icon(kind - RA_TOAST_COMPLETE, icon)
+		: Ach_badge(badge_path, icon, SCALE1(7));
+	// juego ya completado/masterizado: el icono ocupa el lugar de "34/34", al final
+	SDL_Surface* tail = (kind == RA_TOAST_GAME_COMPLETE || kind == RA_TOAST_GAME_MASTERED)
+		? Toast_icon(kind - RA_TOAST_GAME_COMPLETE, SCALE1(26))
+		: NULL;
+	int tail_w = tail ? SCALE1(6) + tail->w : 0;
+	int suffix_w = 0;
+	if (suffix[0]) TTF_SizeUTF8(font.small, suffix, &suffix_w, NULL);
+	int region_w = DEVICE_WIDTH - SCALE1(PADDING) - SCALE1(PADDING + BUTTON_PADDING);
+	int max_text = region_w - (badge ? pad + icon + gap : pad) - pad - suffix_w - tail_w;
+	char shown[160];
+	char full[200];
+	GFX_truncateText(font.small, title, shown, max_text, 0);
+	snprintf(full, sizeof(full), "%s%s", shown, suffix);
+	SDL_Surface* label = TTF_RenderUTF8_Blended(font.small, full, COLOR_WHITE);
+	if (!label) {
+		if (badge) SDL_FreeSurface(badge);
+		if (tail) SDL_FreeSurface(tail);
+		return;
+	}
+
+	int text_x = badge ? pad + icon + gap : pad;
+	int w = text_x + label->w + tail_w + pad;
+	SDL_Surface* s = SDL_CreateRGBSurface(0, w, h, 32, 0x00ff0000,0x0000ff00,0x000000ff,0xff000000);
+	if (s) {
+		SDL_FillRect(s, NULL, 0);
+		Toast_fillPill(s, SDL_MapRGBA(s->format, TRIAD_DARK_GRAY, 255));
+		if (badge) SDL_BlitSurface(badge, NULL, s, &(SDL_Rect){pad, inset});
+		SDL_BlitSurface(label, NULL, s, &(SDL_Rect){text_x, (h - label->h) / 2});
+		if (tail) SDL_BlitSurface(tail, NULL, s, &(SDL_Rect){text_x + label->w + SCALE1(6), (h - tail->h) / 2});
+		PLAT_showToast(s, frames);
+		SDL_FreeSurface(s);
+	}
+	SDL_FreeSurface(label);
+	if (badge) SDL_FreeSurface(badge);
+	if (tail) SDL_FreeSurface(tail);
+}
+
+// cola de avisos: si llegan varios a la vez se muestran uno tras otro
+#define TOAST_QUEUE 8
+typedef struct { char title[128]; char suffix[48]; char badge[200]; int sound; } ToastItem;
+static ToastItem toast_q[TOAST_QUEUE];
+static int toast_n = 0;
+
+static void Toast_pump(void) {
+	if (!toast_n || PLAT_toastActive()) return;
+	ToastItem it = toast_q[0];
+	memmove(&toast_q[0], &toast_q[1], sizeof(ToastItem) * (toast_n - 1));
+	toast_n--;
+	Toast_render(it.title, it.suffix, it.badge[0] ? it.badge : NULL, it.sound, toast_n ? 150 : 240);
+}
+
+static void Toast_show(const char* title, const char* suffix, const char* badge_path, int sound) {
+	if (toast_n >= TOAST_QUEUE) { // cola llena: descarta el mas viejo
+		memmove(&toast_q[0], &toast_q[1], sizeof(ToastItem) * (TOAST_QUEUE - 1));
+		toast_n--;
+	}
+	ToastItem* it = &toast_q[toast_n++];
+	snprintf(it->title, sizeof(it->title), "%s", title ? title : "");
+	snprintf(it->suffix, sizeof(it->suffix), "%s", suffix ? suffix : "");
+	snprintf(it->badge, sizeof(it->badge), "%s", badge_path ? badge_path : "");
+	it->sound = sound;
+	Toast_pump();
+}
+
+#define ACH_MAX 512
+static RA_Ach ach_list[ACH_MAX];
+static SDL_Surface* ach_icons[ACH_MAX];
+
+static void Ach_detail(RA_Ach* a) {
+	GFX_setMode(MODE_MAIN);
+
+	int text_w = screen->w * 88 / 100;
+	char title[160], desc[300], info[96];
+	snprintf(title, sizeof(title), "%s", a->title);
+	snprintf(desc, sizeof(desc), "%s", a->desc);
+	GFX_wrapText(font.medium, title, text_w, 6);
+	GFX_wrapText(font.small, desc, text_w, 14);
+
+	if (a->unlocked && a->when > 0) {
+		char date[48];
+		struct tm* tm = localtime(&a->when);
+		if (tm) strftime(date, sizeof(date), "%d %b %Y", tm);
+		else date[0] = '\0';
+		snprintf(info, sizeof(info), "%u points  -  Unlocked %s", a->points, date);
+	}
+	else snprintf(info, sizeof(info), "%u points  -  %s", a->points, a->unlocked ? "Unlocked" : "Locked");
+
+	int gap = SCALE1(10);
+	int tw, th, dw, dh, iw, ih;
+	GFX_sizeText(font.medium, title, SCALE1(18), &tw, &th);
+	GFX_sizeText(font.small, desc, SCALE1(14), &dw, &dh);
+	GFX_sizeText(font.tiny, info, SCALE1(12), &iw, &ih);
+	int big = SCALE1(96);
+	int room = screen->h - SCALE1(PADDING) * 2 - (th + dh + ih + gap * 3);
+	if (room < big) big = MAX(SCALE1(40), room);
+	SDL_Surface* badge = Ach_badge(a->badge, big, SCALE1(10));
+	int total = big + gap + th + gap + dh + gap + ih;
+	int y = (screen->h - total) / 2;
+	if (y < SCALE1(PADDING)) y = SCALE1(PADDING);
+
+	int dirty = 1;
+	while (1) {
+		GFX_startFrame();
+		PAD_poll();
+
+		if (PAD_justPressed(BTN_A) || PAD_justPressed(BTN_B)) break;
+
+		PWR_update(&dirty, NULL, Menu_beforeSleep, Menu_afterSleep);
+
+		if (dirty) {
+			GFX_clear(screen);
+			int cy = y;
+			if (badge) SDL_BlitSurface(badge, NULL, screen, &(SDL_Rect){(screen->w - big) / 2, cy});
+			cy += big + gap;
+			GFX_blitText(font.medium, title, SCALE1(18), COLOR_WHITE, screen, &(SDL_Rect){(screen->w - tw) / 2, cy, tw, th});
+			cy += th + gap;
+			GFX_blitText(font.small, desc, SCALE1(14), COLOR_LIGHT_TEXT, screen, &(SDL_Rect){(screen->w - dw) / 2, cy, dw, dh});
+			cy += dh + gap;
+			GFX_blitText(font.tiny, info, SCALE1(12), COLOR_GRAY, screen, &(SDL_Rect){(screen->w - iw) / 2, cy, iw, ih});
+			GFX_blitButtonGroup((char*[]){ "B","BACK", NULL }, 0, screen, 1);
+			GFX_flip(screen);
+			dirty = 0;
+		}
+		else GFX_sync();
+
+		hdmimon();
+	}
+	if (badge) SDL_FreeSurface(badge);
+	GFX_setMode(MODE_MENU);
+}
+
+static int OptionAchievements_openMenu(MenuList* list, int i) {
+	if (!RA_isActive()) {
+		Menu_message("RetroAchievements is off.\nLog in from MaxUI Options.", (char*[]){ "B","BACK", NULL });
+		return MENU_CALLBACK_NOP;
+	}
+	int unlocked = 0;
+	int count = RA_hasGame() ? RA_getAchievements(ach_list, ACH_MAX, &unlocked) : 0;
+	if (count == 0) {
+		Menu_message("No achievements for this game.", (char*[]){ "B","BACK", NULL });
+		return MENU_CALLBACK_NOP;
+	}
+
+	int rh = SCALE1(PILL_SIZE);
+	int icon = rh - SCALE1(6);
+	int inset_y = SCALE1(3);
+	int inset_x = SCALE1(12);
+	int side = SCALE1(12);
+	for (int n=0; n<count; n++) ach_icons[n] = Ach_badge(ach_list[n].badge, icon, SCALE1(5));
+
+	int mw = screen->w - SCALE1(PADDING * 2);
+	int ox = SCALE1(PADDING);
+	int top = SCALE1(PADDING + PILL_SIZE);
+	int avail = screen->h - top - SCALE1(PADDING) - 2 * SCALE1(12);
+	int visible = avail / rh;
+	if (visible < 3) visible = 3;
+	if (visible > count) visible = count;
+
+	int selected = 0;
+	int start = 0;
+	int dirty = 1;
+	int quit_menu = 0;
+
+	while (!quit_menu) {
+		GFX_startFrame();
+		PAD_poll();
+
+		if (PAD_justRepeated(BTN_UP)) {
+			selected -= 1;
+			if (selected < 0) {
+				selected = count - 1;
+				start = MAX(0, count - visible);
+			}
+			else if (selected < start) start = selected;
+			dirty = 1;
+		}
+		else if (PAD_justRepeated(BTN_DOWN)) {
+			selected += 1;
+			if (selected >= count) {
+				selected = 0;
+				start = 0;
+			}
+			else if (selected >= start + visible) start = selected - visible + 1;
+			dirty = 1;
+		}
+		else if (PAD_justRepeated(BTN_L1)) {
+			selected = MAX(0, selected - visible);
+			start = MAX(0, start - visible);
+			dirty = 1;
+		}
+		else if (PAD_justRepeated(BTN_R1)) {
+			selected = MIN(count - 1, selected + visible);
+			start = MIN(MAX(0, count - visible), start + visible);
+			dirty = 1;
+		}
+		else if (PAD_justPressed(BTN_A)) {
+			Ach_detail(&ach_list[selected]);
+			dirty = 1;
+		}
+		else if (PAD_justPressed(BTN_B)) quit_menu = 1;
+
+		PWR_update(&dirty, NULL, Menu_beforeSleep, Menu_afterSleep);
+
+		if (dirty) {
+			GFX_clear(screen);
+
+			char head[48];
+			snprintf(head, sizeof(head), "Unlocked %d/%d", unlocked, count);
+			SDL_Surface* text = TTF_RenderUTF8_Blended(font.tiny, head, COLOR_WHITE);
+			SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){
+				SCALE1(PADDING + BUTTON_PADDING),
+				SCALE1(PADDING) + (SCALE1(PILL_SIZE) - text->h) / 2
+			});
+			SDL_FreeSurface(text);
+
+			char* desc = NULL;
+			char desc_buf[300];
+			int selected_row = selected - start;
+			for (int n=start, j=0; n<start+visible; n++, j++) {
+				RA_Ach* a = &ach_list[n];
+				int y = top + j * rh;
+				SDL_Color color = a->unlocked ? COLOR_WHITE : COLOR_GRAY;
+
+				char pts[24];
+				snprintf(pts, sizeof(pts), "%u pts", a->points);
+				int pts_w = 0;
+				TTF_SizeUTF8(font.tiny, pts, &pts_w, NULL);
+
+				int name_x = inset_x + icon + SCALE1(10);
+				int max_name = mw - name_x - pts_w - side * 2 - SCALE1(8);
+				char shown[160];
+				int name_w = GFX_truncateText(font.small, a->title, shown, max_name, 0);
+
+				if (j == selected_row) {
+					GFX_blitPill(ASSET_DARK_GRAY_PILL, screen, &(SDL_Rect){ox, y, mw, rh});
+					GFX_blitPill(ASSET_WHITE_PILL, screen, &(SDL_Rect){ox, y, name_x + name_w + side, rh});
+					color = COLOR_BLACK;
+					snprintf(desc_buf, sizeof(desc_buf), "%s", a->desc);
+					GFX_wrapText(font.tiny, desc_buf, SCALE1(240), 2);
+					desc = desc_buf;
+				}
+
+				if (ach_icons[n]) SDL_BlitSurface(ach_icons[n], NULL, screen, &(SDL_Rect){ox + inset_x, y + inset_y});
+
+				text = TTF_RenderUTF8_Blended(font.small, shown, color);
+				SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){ox + name_x, y + (rh - text->h) / 2});
+				SDL_FreeSurface(text);
+
+				text = TTF_RenderUTF8_Blended(font.tiny, pts, COLOR_WHITE);
+				SDL_BlitSurface(text, NULL, screen, &(SDL_Rect){ox + mw - pts_w - side, y + (rh - text->h) / 2});
+				SDL_FreeSurface(text);
+			}
+
+			if (count > visible) {
+				int sx = (screen->w - SCALE1(24)) / 2;
+				int sy = SCALE1((PILL_SIZE - 4) / 2);
+				if (start > 0) GFX_blitAsset(ASSET_SCROLL_UP, NULL, screen, &(SDL_Rect){sx, SCALE1(PADDING) + sy});
+				if (start + visible < count) GFX_blitAsset(ASSET_SCROLL_DOWN, NULL, screen, &(SDL_Rect){sx, top + visible * rh + SCALE1(6)});
+			}
+
+			if (desc) {
+				int w, h;
+				GFX_sizeText(font.tiny, desc, SCALE1(12), &w, &h);
+				GFX_blitText(font.tiny, desc, SCALE1(12), COLOR_WHITE, screen, &(SDL_Rect){
+					(screen->w - w) / 2,
+					screen->h - SCALE1(PADDING - 4) - h,
+					w, h
+				});
+			}
+
+			GFX_flip(screen);
+			dirty = 0;
+		}
+		else GFX_sync();
+
+		hdmimon();
+	}
+
+	for (int n=0; n<count; n++) {
+		if (ach_icons[n]) SDL_FreeSurface(ach_icons[n]);
+		ach_icons[n] = NULL;
+	}
+	return MENU_CALLBACK_NOP;
+}
+
+
+#include "guide_reader.h"
+
+// ---------- minarch.elf --ra-fetch <rom>: descarga los logros del juego sin abrir el core ni el video ----------
+static void RaFetch_notice(const char* t) { (void)t; }
+static void RaFetch_toast(const char* t, const char* s, const char* b, int k) { (void)t; (void)s; (void)b; (void)k; }
+
+static int RaFetch_main(const char* rom_path) {
+	RA_Core c = { NULL, NULL, RaFetch_notice, RaFetch_toast };
+	char tag_name[MAX_PATH];
+	char* dot;
+	RA_setHeadless();
+	RA_init(&c);
+	if (!RA_isActive()) return 2;
+	getEmuName((char*)rom_path, tag_name);
+	// extensiones que se buscan dentro de un .zip (maximo 31)
+	strcpy((char*)core.extensions, "nes|fds|unf|sfc|smc|gb|gbc|gba|md|gen|smd|32x|sms|gg|sg|pce|sgx|a26|a78|lnx|ngp|ngc|ws|wsc|vb|col|n64|z64|bin|iso");
+	strcpy((char*)core.tag, tag_name);
+	dot = strrchr(rom_path, '.');
+	core.need_fullpath = dot && (!strcasecmp(dot, ".cue") || !strcasecmp(dot, ".chd") || !strcasecmp(dot, ".iso") || !strcasecmp(dot, ".m3u") || !strcasecmp(dot, ".pbp"));
+	Game_open((char*)rom_path);
+	if (!game.is_open) return 3;
+	RA_setGamePath(game.path);
+	RA_loadGame(tag_name, game.tmp_path[0] ? game.tmp_path : game.path, game.data, game.size);
+	for (int i=0; i<800 && !RA_loadState(); i++) { // hasta ~40 s
+		RA_frame();
+		usleep(50000);
+	}
+	RA_quit();
+	return RA_loadState()==1 ? 0 : 4;
+}
+
 int main(int argc , char* argv[]) {
 	LOG_info("MinArch\n");
+	if (argc>=3 && !strcmp(argv[1], "--ra-fetch")) return RaFetch_main(argv[2]);
 
 	setOverclock(overclock); // default to normal
 	// force a stack overflow to ensure asan is linked and actually working
@@ -4697,6 +6108,10 @@ int main(int argc , char* argv[]) {
 	
 	// Overrides_init();
 	
+	{
+		RA_Core ra_core = { core_getMemoryData, core_getMemorySize, Notice_show, Toast_show };
+		RA_init(&ra_core);
+	}
 	Core_open(core_path, tag_name);
 	Game_open(rom_path); // nes tries to load gamegenie setting before this returns ffs
 	if (!game.is_open) goto finish;
@@ -4729,6 +6144,7 @@ int main(int argc , char* argv[]) {
 	Menu_init();
 	State_resume();
 	Menu_initState(); // make ready for state shortcuts
+	Cheats_boot();
 	
 	if (thread_video) {
 		core_mx = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -4743,6 +6159,9 @@ int main(int argc , char* argv[]) {
 	// for better frame pacing?
 	GFX_clearAll();
 	GFX_flip(screen);
+	GFX_transitionLive(1); // en juego la revelada va sobre los cuadros vivos: no se detiene ni el juego ni el audio
+	SND_fadeIn(); // el audio sube gradualmente (1 s), este o no activada la transicion
+	GFX_transitionInRequest(); // MaxUI: el primer cuadro del juego se revela desde negro (cuadricula)
 	
 	Special_init(); // after config
 	
@@ -4758,17 +6177,25 @@ int main(int argc , char* argv[]) {
 
 		if (thread_video && !quit) {
 			pthread_mutex_lock(&core_mx);
-			pthread_cond_wait(&core_rq,&core_mx);
+			while (__atomic_load_n(&core_runs, __ATOMIC_SEQ_CST) == core_seen && (should_run_core || __atomic_load_n(&core_running, __ATOMIC_SEQ_CST)) && !quit) {
+				struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_nsec += 20000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+				pthread_cond_timedwait(&core_rq, &core_mx, &ts); // con tiempo limite: nunca se queda esperando para siempre
+			}
 			
+			core_seen = __atomic_load_n(&core_runs, __ATOMIC_SEQ_CST); // se presenta en cada cuadro del core: si no hubo imagen nueva (video NULL) se repite la anterior
 			if (backbuffer) {
 				video_refresh_callback_main(backbuffer->pixels,backbuffer->w,backbuffer->h,backbuffer->pitch);
 				GFX_flip(screen);
 			}
-			core_rq = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+			core_frame_ready = 0;
 			pthread_mutex_unlock(&core_mx);
 		}
 		
-		if (show_menu) Menu_loop();
+		Toast_pump();
+		RA_frame();
+		
+		if (show_menu) { GFX_transitionLive(0); Menu_loop(); GFX_transitionLive(1); } // el menu no redibuja cada cuadro: revela bloqueando
 		
 		if (toggle_thread) {
 			toggle_thread = 0;
@@ -4802,6 +6229,8 @@ int main(int argc , char* argv[]) {
 		hdmimon();
 	}
 	
+	RA_quit();
+	Cheats_guardRemove();   // cierre limpio: Quit, Save & Quit, HDMI
 	Menu_quit();
 	QuitSettings();
 	
